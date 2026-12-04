@@ -1,4 +1,5 @@
 'use client';
+import { TestRoundNotice } from '../../../../components/PeriodType';
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
@@ -288,7 +289,7 @@ export default function ManagerEvaluationsEmployeeListPage() {
           <Link href="/manager/evaluations" className="btn btn-secondary">
             Back to workspace
           </Link>
-        </header>
+        </header><TestRoundNotice period={period}/>
 
         {errorMessage && (
           <div className="login-error" style={{ marginBottom: 12 }}>

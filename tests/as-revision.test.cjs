@@ -9,7 +9,7 @@ function loadTs(filename, overrides={}, cache=new Map()) {
   const mod=new Module(file,module);cache.set(file,mod);mod.filename=file;mod.paths=module.paths;
   mod.require=name=>{
     if(Object.hasOwn(overrides,name))return overrides[name];
-    if(name.endsWith('.css'))return {__esModule:true,default:{}};
+    if(name.endsWith('.css'))return {__esModule:true,default:new Proxy({},{get:(_,key)=>String(key)})};
     if(name.startsWith('.')){const target=path.resolve(path.dirname(file),name);return loadTs(target+(['.ts','.tsx'].find(extension=>fs.existsSync(target+extension))??'.ts'),overrides,cache);}
     return require(name);
   };
@@ -19,7 +19,7 @@ function loadTs(filename, overrides={}, cache=new Map()) {
 const ids={admin:'10000000-0000-0000-0000-000000000001',user:'10000000-0000-0000-0000-000000000002',manager:'10000000-0000-0000-0000-000000000003',other:'10000000-0000-0000-0000-000000000004',
   team:'20000000-0000-0000-0000-000000000001',otherTeam:'20000000-0000-0000-0000-000000000002',a:'30000000-0000-0000-0000-000000000001',b:'30000000-0000-0000-0000-000000000002',c:'30000000-0000-0000-0000-000000000003',added:'30000000-0000-0000-0000-000000000004',excluded:'30000000-0000-0000-0000-000000000005',otherTask:'30000000-0000-0000-0000-000000000006'};
 const migration=name=>fs.readFileSync('supabase/migrations/'+name,'utf8');
-async function fixture(stage=1, draftTaskSupport=true, originalExclusion=true, operationalEditing=true) {
+async function fixture(stage=1, draftTaskSupport=true, originalExclusion=true, operationalEditing=true, businessFields=true) {
   const {PGlite}=require(process.env.MONTHLY_REVIEW_PGLITE_PATH);const db=new PGlite();
   await db.exec(`CREATE ROLE authenticated;CREATE ROLE anon;CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claim.sub',true),'')::uuid $$;
@@ -53,6 +53,7 @@ async function fixture(stage=1, draftTaskSupport=true, originalExclusion=true, o
   if(stage>=3&&draftTaskSupport)await db.exec(migration('20261026030000_as_revision_delete_unpublished_period.sql'));
   if(stage>=3&&draftTaskSupport&&originalExclusion)await db.exec(migration('20261026040000_as_revision_original_task_exclusion.sql'));
   if(stage>=3&&draftTaskSupport&&originalExclusion&&operationalEditing)await db.exec(migration('20261030000000_allow_own_as_original_operational_edits.sql'));
+  if(stage>=3&&draftTaskSupport&&originalExclusion&&operationalEditing&&businessFields)await db.exec(migration('20261110000000_as_revision_business_fields.sql'));
   const login=async id=>{await db.exec('RESET ROLE');await db.query("SELECT set_config('request.jwt.claim.sub',$1,false)",[id]);await db.exec('SET ROLE authenticated');};
   const rpc=async(name,args)=> (await db.query(`SELECT to_jsonb(${name}(${args.map((_,i)=>'$'+(i+1)).join(',')})) AS result`,args)).rows[0].result;
   await login(ids.admin);
@@ -183,6 +184,383 @@ test('milestone 2: owner-only drafts, effective totals, comparison and immutable
   }finally{await db.close();}
 });
 module.exports={fixture,ids,loadTs};
+
+async function safeRoundFixture(){
+  const f=await fixture(3);const {db}=f;
+  // This is a new in-memory PostgreSQL database, never the app's Supabase database.
+  await db.exec('RESET ROLE; DROP TABLE assessment_task_snapshots');
+  for(const name of ['20260713010000_add_phase2_self_evaluation.sql','20260714000000_add_phase22_scoring_and_submission_status.sql',
+    '20260714010000_add_phase3_manager_evaluations.sql','20260714020000_add_phase31_manager_return_workflow.sql',
+    '20260714030000_add_phase4_peer_reviews.sql','20260714040000_add_phase41_manager_evaluation_assignments.sql',
+    '20260714050000_add_phase5_assessment_ai_summaries.sql','20260715000000_phase7_security_rls.sql','20260805000000_add_peer_feedback_assignments.sql'])await db.exec(migration(name));
+  await db.exec(`GRANT USAGE ON SCHEMA auth TO authenticated,anon; GRANT SELECT ON profiles,teams TO authenticated;
+    GRANT ALL ON assessment_periods,attribute_criteria,assessment_task_snapshots,task_self_evaluations,attribute_self_evaluations,
+    self_evaluation_submissions,task_manager_evaluations,attribute_manager_evaluations,manager_evaluation_submissions,
+    manager_evaluation_assignments,peer_review_imports,peer_review_results,peer_review_summaries,assessment_ai_summaries,
+    peer_feedback_assignments,peer_feedback_period_settings TO authenticated;`);
+  await db.exec(migration('20261201000000_safe_test_rounds.sql'));
+  await db.exec(migration('20261204000000_as_revision_employee_inbox_metadata.sql'));
+  await f.login(ids.admin);return f;
+}
+
+test('employee AS inbox metadata diagnoses periods without leaking AS data and keeps test requests visible through the complete workflow',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc,period}=await safeRoundFixture();
+  try{
+    await rpc('as_revision_delete_period',[period.id,0]);
+    await login(ids.user);let inbox=await rpc('as_revision_employee_inbox_metadata',[]);
+    assert.equal(inbox.has_periods,false);assert.deepEqual(inbox.periods,[]);assert.equal(inbox.own_request_count,0);
+    await login(ids.admin);
+    const configuration={title:'Employee Test Visibility',year:2027,cycle:'Annual',starts_at:'2020-01-01',ends_at:'2099-01-01',period_type:'test'};
+    const testPeriod=await rpc('as_revision_save_period',[null,JSON.stringify(configuration),0]);
+    const onlyOther=await rpc('as_revision_save_period',[null,JSON.stringify({...configuration,title:'Private production eligibility',period_type:'production',eligible_profile_ids:[ids.other]}),0]);
+    await login(ids.user);inbox=await rpc('as_revision_employee_inbox_metadata',[]);
+    assert.equal(inbox.has_periods,true);assert.equal(inbox.periods.length,1);assert.equal(inbox.periods[0].status,'draft');assert.equal(inbox.periods[0].initialized,false);
+    assert.equal(inbox.periods.some(p=>p.id===onlyOther.id),false);
+    assert.equal((await db.query('SELECT * FROM as_revision_periods')).rows.length,0); // Draft metadata does not broaden table RLS.
+    assert.deepEqual(Object.keys(inbox.periods[0]).sort(),['id','title','year','cycle','period_type','status','starts_at','ends_at','initialized'].sort());
+    const noAsProfile='10000000-0000-0000-0000-000000000005';
+    await db.exec('RESET ROLE');await db.query("INSERT INTO profiles(id,email,display_name,role,team_id) VALUES($1,'no-as@test','Active without AS','user',$2)",[noAsProfile,ids.team]);
+    await login(ids.admin);let opened=await rpc('as_revision_set_period_status',[testPeriod.id,'open',0]);
+    const originals=(await db.query('SELECT * FROM tasks ORDER BY id')).rows;
+    const allRequests=(await db.query('SELECT * FROM as_revision_requests WHERE period_id=$1',[testPeriod.id])).rows;assert.equal(allRequests.length,2);
+    const own=allRequests.find(row=>row.employee_profile_id===ids.user),other=allRequests.find(row=>row.employee_profile_id===ids.other);
+    await login(noAsProfile);const uncaptured=await rpc('as_revision_employee_inbox_metadata',[]);
+    assert.equal(uncaptured.own_request_count,0);assert.deepEqual(uncaptured.request_editability,{});
+    assert.equal(uncaptured.periods.find(p=>p.id===testPeriod.id).initialized,true);
+    assert.equal((await db.query('SELECT * FROM as_revision_requests')).rows.length,0);
+    await login(ids.user);inbox=await rpc('as_revision_employee_inbox_metadata',[]);
+    assert.equal(inbox.own_request_count,1);assert.deepEqual(Object.keys(inbox.request_editability),[own.id]);assert.equal(inbox.request_editability[own.id],true);
+    assert.equal(inbox.periods[0].initialized,true);
+    assert.equal(JSON.stringify(inbox).includes(other.id),false);assert.equal(JSON.stringify(inbox).includes('Staff B'),false);assert.equal(JSON.stringify(inbox).includes('baseline'),false);
+    assert.deepEqual((await db.query('SELECT id FROM as_revision_requests')).rows.map(row=>row.id),[own.id]);
+    await assert.rejects(rpc('as_revision_workspace',[other.id]),/access denied/);
+    const before=(await rpc('as_revision_workspace',[own.id])).request.baseline;
+    await rpc('as_revision_employee_inbox_metadata',[]);await rpc('as_revision_employee_inbox_metadata',[]);
+    await login(ids.admin);opened=await rpc('as_revision_set_period_status',[testPeriod.id,'open',opened.revision]);
+    assert.equal((await db.query('SELECT * FROM as_revision_requests WHERE period_id=$1',[testPeriod.id])).rows.length,2);
+    const future=await rpc('as_revision_save_period',[testPeriod.id,JSON.stringify({...configuration,starts_at:'2098-01-01'}),opened.revision]);
+    await login(ids.user);assert.equal((await rpc('as_revision_employee_inbox_metadata',[])).request_editability[own.id],false);
+    assert.equal((await db.query('SELECT * FROM as_revision_requests')).rows.length,1);
+    await login(ids.admin);const expired=await rpc('as_revision_save_period',[testPeriod.id,JSON.stringify({...configuration,starts_at:'2000-01-01',ends_at:'2001-01-01'}),future.revision]);
+    await login(ids.user);assert.equal((await rpc('as_revision_employee_inbox_metadata',[])).request_editability[own.id],false);
+    await assert.rejects(rpc('as_revision_submit',[own.id,0,true]),/authorized revision window/);
+    await login(ids.admin);const active=await rpc('as_revision_save_period',[testPeriod.id,JSON.stringify(configuration),expired.revision]);
+    const closed=await rpc('as_revision_set_period_status',[testPeriod.id,'closed',active.revision]);
+    await login(ids.user);assert.equal((await rpc('as_revision_employee_inbox_metadata',[])).request_editability[own.id],false);
+    assert.equal((await rpc('as_revision_workspace',[own.id])).can_edit,false);
+    await login(ids.admin);await rpc('as_revision_set_period_status',[testPeriod.id,'open',closed.revision]);
+    await login(ids.user);let workspace=await rpc('as_revision_workspace',[own.id]);assert.deepEqual(workspace.request.baseline,before);
+    workspace.items.find(item=>item.source_task_id===ids.b).business.description='Own test draft preserved on reload';
+    const saved=await rpc('as_revision_save_draft',[own.id,0,JSON.stringify(workspace.items)]);
+    assert.equal((await rpc('as_revision_workspace',[own.id])).items.find(item=>item.source_task_id===ids.b).business.description,'Own test draft preserved on reload');
+    await rpc('as_revision_submit',[own.id,saved.draft_revision,true]);assert.equal((await rpc('as_revision_employee_inbox_metadata',[])).request_editability[own.id],false);
+    await login(ids.manager);await assert.rejects(rpc('as_revision_employee_inbox_metadata',[]),/Only authenticated employees/);
+    await rpc('as_revision_review',[own.id,null,'return','Practice correction',1]);
+    await login(ids.user);inbox=await rpc('as_revision_employee_inbox_metadata',[]);assert.equal(inbox.request_editability[own.id],true);
+    workspace=await rpc('as_revision_workspace',[own.id]);await rpc('as_revision_submit',[own.id,workspace.request.draft_revision,true]);
+    await login(ids.manager);for(const item of workspace.items.filter(item=>item.kind==='original'))await rpc('as_revision_review',[own.id,item.id,'approve','',2]);
+    await login(ids.user);inbox=await rpc('as_revision_employee_inbox_metadata',[]);assert.equal(inbox.own_request_count,1);assert.equal(inbox.request_editability[own.id],false);
+    assert.equal((await db.query('SELECT status FROM as_revision_requests')).rows[0].status,'published_test');
+    await login(ids.admin);assert.deepEqual((await db.query('SELECT * FROM tasks ORDER BY id')).rows,originals);
+    await assert.rejects(rpc('as_revision_employee_inbox_metadata',[]),/Only authenticated employees/);
+    await db.exec('RESET ROLE; SET ROLE anon');await assert.rejects(rpc('as_revision_employee_inbox_metadata',[]),/permission denied/);
+  }finally{await db.close();}
+});
+
+test('safe-round cleanup refuses unknown cascade dependencies, rolls assessment writes back and rejects cross-period sources',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc}=await safeRoundFixture();
+  try{
+    const prod=(await db.query("INSERT INTO assessment_periods(title,status) VALUES('Legacy default','self_open') RETURNING *")).rows[0];
+    assert.equal(prod.period_type,'production');
+    const p=(await db.query("INSERT INTO assessment_periods(title,status,period_type) VALUES('Protected practice','self_open','test') RETURNING *")).rows[0];
+    const snapshot=(await db.query("INSERT INTO assessment_task_snapshots(period_id,employee_id,task_id,task_name,weight) VALUES($1,'Staff A',$2,'Official',40) RETURNING id",[prod.id,ids.b])).rows[0].id;
+    await assert.rejects(db.query("INSERT INTO assessment_ai_summaries(period_id,employee_id,summary_scope,source_snapshot_ids) VALUES($1,'Staff A','employee_workload',$2)",[p.id,[snapshot]]),/same test period/);
+    await assert.rejects(db.query("INSERT INTO task_self_evaluations(period_id,employee_id,task_id,self_progress_score) VALUES($1,'Staff A',$2,4)",[p.id,ids.otherTask]),/belong to the employee/);
+    await assert.rejects(db.query("INSERT INTO peer_feedback_period_settings(period_id,default_form_url) VALUES($1,'https://example.test')",[p.id]),/production only/);
+    await login(ids.user);await rpc('prepare_test_assessment',[p.id]);
+    await db.query("INSERT INTO task_self_evaluations(period_id,employee_id,task_id,self_progress_score) VALUES($1,'Staff A',$2,4)",[p.id,ids.b]);
+    await login(ids.admin);await db.query("UPDATE assessment_periods SET status='completed' WHERE id=$1",[p.id]);
+    await db.exec('RESET ROLE; CREATE TABLE unknown_test_dependent(id uuid,period_id uuid REFERENCES assessment_periods(id) ON DELETE CASCADE)');
+    await db.query('INSERT INTO unknown_test_dependent VALUES(gen_random_uuid(),$1)',[p.id]);
+    await login(ids.admin);let preview=await rpc('test_round_cleanup_preview',['assessment',p.id]);
+    assert.equal(preview.can_delete,false);assert.match(preview.blocked_reason,/Unreviewed cleanup dependency/);
+    await assert.rejects(rpc('delete_test_round',['assessment',p.id,p.title,preview.contents_token]),/Unreviewed/);
+    await db.exec('RESET ROLE; DROP TABLE unknown_test_dependent');
+    await login(ids.admin);preview=await rpc('test_round_cleanup_preview',['assessment',p.id]);assert.equal(preview.can_delete,true);
+    await db.exec(`RESET ROLE; CREATE FUNCTION block_test_snapshot_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Snapshot cleanup failed'; END $$;
+      CREATE TRIGGER block_test_snapshot_cleanup BEFORE DELETE ON assessment_task_snapshots FOR EACH ROW EXECUTE FUNCTION block_test_snapshot_cleanup();`);
+    await login(ids.admin);await assert.rejects(rpc('delete_test_round',['assessment',p.id,p.title,preview.contents_token]),/Snapshot cleanup failed/);
+    assert.equal((await db.query('SELECT * FROM task_self_evaluations WHERE period_id=$1',[p.id])).rows.length,1);
+    assert.equal((await db.query('SELECT * FROM assessment_task_snapshots WHERE period_id=$1',[p.id])).rows.length,3);
+    assert.equal((await db.query('SELECT * FROM test_round_cleanup_audit')).rows.length,0);
+    await db.exec('RESET ROLE; DROP TRIGGER block_test_snapshot_cleanup ON assessment_task_snapshots');
+    await login(ids.manager);await assert.rejects(rpc('delete_test_round',['assessment',p.id,p.title,preview.contents_token]),/Only admins/);
+    await login(ids.admin);await rpc('delete_test_round',['assessment',p.id,p.title,preview.contents_token]);
+    assert.equal((await db.query('SELECT * FROM assessment_task_snapshots WHERE period_id=$1',[prod.id])).rows.length,1);
+  }finally{await db.close();}
+});
+
+test('safe AS test rounds coexist with production, simulate full approvals without task writes, and clean up atomically',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc,period}=await safeRoundFixture();
+  try{
+    assert.equal((await db.query('SELECT period_type FROM as_revision_periods WHERE id=$1',[period.id])).rows[0].period_type,'production');
+    const tasksBefore=(await db.query('SELECT * FROM tasks ORDER BY id')).rows;
+    const config={title:'Practice AS',year:2027,cycle:'Practice',starts_at:'2020-01-01',ends_at:'2099-01-01',period_type:'test'};
+    const testPeriod=await rpc('as_revision_save_period',[null,JSON.stringify(config),0]);
+    const second=await rpc('as_revision_save_period',[null,JSON.stringify({...config,title:'Other test'}),0]);
+    await rpc('as_revision_set_period_status',[testPeriod.id,'open',0]);
+    await rpc('as_revision_set_period_status',[period.id,'open',0]);
+    await rpc('as_revision_set_period_status',[second.id,'open',0]);
+    await assert.rejects(db.query("UPDATE as_revision_periods SET period_type='production' WHERE id=$1",[testPeriod.id]),/immutable|permission denied/);
+    await assert.rejects(rpc('as_revision_save_period',[testPeriod.id,JSON.stringify({...config,period_type:'production'}),1]),/immutable/);
+    const request=(await db.query("SELECT * FROM as_revision_requests WHERE period_id=$1 AND employee_id='Staff A'",[testPeriod.id])).rows[0];
+    const outsideRequest=(await db.query("SELECT id FROM as_revision_requests WHERE period_id=$1 AND employee_id='Staff B'",[testPeriod.id])).rows[0];
+    assert.equal(request.period_type,'test');assert.equal((await db.query('SELECT * FROM as_revision_requests')).rows.length,6);
+    await login(ids.user);const proposalDraft=await rpc('as_revision_add_task',[request.id,0,'New official TEST AS',null,true]);
+    let workspace=await rpc('as_revision_workspace',[request.id]);
+    workspace.items.find(item=>item.source_task_id===ids.b).business.name='Revised only in TEST';
+    workspace.items.find(item=>item.source_task_id===ids.c).action='exclude';
+    const promoted=workspace.items.find(item=>item.source_task_id===ids.added);promoted.action='promote';promoted.business.weight=40;
+    const proposal=workspace.items.find(item=>item.is_new);proposal.business.weight=60;
+    let saved=await rpc('as_revision_save_draft',[request.id,proposalDraft.draft_revision,JSON.stringify(workspace.items)]);
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    await login(ids.other);await assert.rejects(rpc('as_revision_workspace',[request.id]),/access denied/);
+    await login(ids.manager);await assert.rejects(rpc('as_revision_workspace',[outsideRequest.id]),/access denied/);
+    await assert.rejects(rpc('as_revision_review',[outsideRequest.id,null,'return','Out of team',1]),/authorized non-self/);
+    await rpc('as_revision_review',[request.id,null,'return','Practice return',1]);
+    await login(ids.user);workspace=await rpc('as_revision_workspace',[request.id]);
+    saved=await rpc('as_revision_save_draft',[request.id,workspace.request.draft_revision,JSON.stringify(workspace.items)]);
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    await login(ids.manager);const originals=workspace.items.filter(item=>item.kind==='original'||item.action==='promote');
+    for(const item of originals.slice(0,-1))await rpc('as_revision_review',[request.id,item.id,'approve','',2]);
+    const final=originals.at(-1);
+    const approvals=await Promise.all([rpc('as_revision_review',[request.id,final.id,'approve','Final',2]),rpc('as_revision_review',[request.id,final.id,'approve','Retry',2])]);
+    assert.ok(approvals.every(row=>row.status==='published_test'));
+    workspace=await rpc('as_revision_workspace',[request.id]);assert.match(workspace.publication.effective_version,/^TEST-/);
+    assert.equal(workspace.publication.published_tasks.find(task=>task.id===ids.b).name,'Revised only in TEST');
+    assert.equal(workspace.publication.published_tasks.find(task=>task.id===ids.added).task_source,'as_original');
+    assert.ok(workspace.publication.published_tasks.find(task=>task.id===ids.c).as_archived_at);
+    await login(ids.admin);assert.deepEqual((await db.query('SELECT * FROM tasks ORDER BY id')).rows,tasksBefore);
+    assert.equal((await db.query('SELECT * FROM as_revision_publications')).rows.length,0);
+    assert.equal((await db.query('SELECT * FROM tasks WHERE id=$1',[proposal.source_task_id])).rows.length,0);
+    await db.exec('RESET ROLE');await assert.rejects(rpc('as_revision_publish_production_internal',[request.id,2]),/rejects test/);
+    await login(ids.admin);await assert.rejects(rpc('delete_test_round',['as_revision',period.id,period.title,'bad']),/Production/);
+    await rpc('as_revision_set_period_status',[testPeriod.id,'closed',1]);
+    let preview=await rpc('test_round_cleanup_preview',['as_revision',testPeriod.id]);assert.equal(preview.can_delete,true);
+    assert.equal(preview.counts.as_revision_test_publications,1);assert.equal(preview.counts.submissions,2);
+    await login(ids.user);await assert.rejects(rpc('delete_test_round',['as_revision',testPeriod.id,testPeriod.title,preview.contents_token]),/Only admins/);
+    await login(ids.admin);await assert.rejects(rpc('delete_test_round',['as_revision',testPeriod.id,'Wrong',preview.contents_token]),/exact period/);
+    await assert.rejects(db.query('DELETE FROM as_revision_periods WHERE id=$1',[testPeriod.id]),/permission denied|confirmed/);
+    await login(ids.manager);await rpc('as_revision_review',[request.id,null,'comment','Changes preview token',2]);
+    await login(ids.admin);await assert.rejects(rpc('delete_test_round',['as_revision',testPeriod.id,testPeriod.title,preview.contents_token]),/preview again/);
+    preview=await rpc('test_round_cleanup_preview',['as_revision',testPeriod.id]);
+    await db.exec(`RESET ROLE; CREATE FUNCTION reject_test_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Test dependency fails'; END $$;
+      CREATE TRIGGER reject_test_cleanup BEFORE DELETE ON as_revision_test_publications FOR EACH ROW EXECUTE FUNCTION reject_test_cleanup();`);
+    await login(ids.admin);await assert.rejects(rpc('delete_test_round',['as_revision',testPeriod.id,testPeriod.title,preview.contents_token]),/dependency fails/);
+    assert.equal((await db.query('SELECT * FROM as_revision_test_publications WHERE request_id=$1',[request.id])).rows.length,1);
+    assert.ok((await db.query('SELECT * FROM as_revision_reviews WHERE request_id=$1',[request.id])).rows.length>0);
+    await db.exec('RESET ROLE; DROP TRIGGER reject_test_cleanup ON as_revision_test_publications');
+    await login(ids.admin);await rpc('delete_test_round',['as_revision',testPeriod.id,testPeriod.title,preview.contents_token]);
+    assert.equal((await db.query('SELECT * FROM as_revision_periods WHERE id=$1',[testPeriod.id])).rows.length,0);
+    assert.equal((await db.query('SELECT * FROM as_revision_periods WHERE id=$1',[second.id])).rows.length,1);
+    assert.deepEqual((await db.query('SELECT * FROM tasks ORDER BY id')).rows,tasksBefore);
+    assert.equal((await db.query('SELECT * FROM test_round_cleanup_audit')).rows.length,1);
+    const real=(await db.query("SELECT * FROM as_revision_requests WHERE period_id=$1 AND employee_id='Staff A'",[period.id])).rows[0];
+    await login(ids.user);await rpc('as_revision_submit',[real.id,0,true]);await login(ids.manager);
+    const production=await rpc('as_revision_workspace',[real.id]);
+    for(const item of production.items.filter(item=>item.kind==='original'))await rpc('as_revision_review',[real.id,item.id,'approve','',1]);
+    assert.equal((await rpc('as_revision_workspace',[real.id])).request.status,'published');
+  }finally{await db.close();}
+});
+
+test('safe assessment test rounds retain RLS and scoring inputs, isolate submissions/peer/AI, and clean only completed test data',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc}=await safeRoundFixture();
+  try{
+    const create=async(title,type='production')=>(await db.query("INSERT INTO assessment_periods(title,period_type,status) VALUES($1,$2,'self_open') RETURNING *",[title,type])).rows[0];
+    const prod=await create('Official'),testPeriod=await create('Practice evaluation','test'),other=await create('Other practice','test');
+    const tasksBefore=(await db.query('SELECT * FROM tasks ORDER BY id')).rows;
+    assert.equal((await db.query('SELECT * FROM manager_evaluation_assignments WHERE period_id=$1',[prod.id])).rows.length,0);
+    const assignments=(await db.query('SELECT * FROM manager_evaluation_assignments WHERE period_id=$1',[testPeriod.id])).rows;
+    assert.equal(assignments.length,1);assert.equal(assignments[0].employee_id,'Staff A');assert.equal(assignments[0].evaluator_id,ids.manager);
+    await assert.rejects(db.query("UPDATE assessment_periods SET period_type='production' WHERE id=$1",[testPeriod.id]),/immutable/);
+    await assert.rejects(db.query('INSERT INTO manager_evaluation_assignments(period_id,employee_id,evaluator_id) VALUES($1,$2,$3)',[testPeriod.id,'Staff B',ids.manager]),/within the employee team/);
+    await db.query('INSERT INTO assessment_task_snapshots(period_id,employee_id,task_id,task_name,weight) VALUES($1,$2,$3,$4,40)',[prod.id,'Staff A',ids.b,'Official AS']);
+    await db.query('INSERT INTO task_self_evaluations(period_id,employee_id,task_id,self_progress_score) VALUES($1,$2,$3,3)',[prod.id,'Staff A',ids.b]);
+    const official=(await db.query('SELECT * FROM task_self_evaluations WHERE period_id=$1',[prod.id])).rows;
+    const criterion=(await db.query('SELECT id FROM attribute_criteria ORDER BY id LIMIT 1')).rows[0].id;
+    await login(ids.user);await rpc('prepare_test_assessment',[testPeriod.id]);
+    assert.equal((await db.query('SELECT * FROM assessment_task_snapshots WHERE period_id=$1',[testPeriod.id])).rows.length,3);
+    await assert.rejects(rpc('prepare_test_assessment',[prod.id]),/Only test/);
+    await db.query('INSERT INTO task_self_evaluations(period_id,employee_id,task_id,self_progress_score,evidence_url) VALUES($1,$2,$3,5,$4)',[testPeriod.id,'Staff A',ids.b,'https://example.test/evidence']);
+    await db.query('INSERT INTO attribute_self_evaluations(period_id,employee_id,criterion_id,self_score) VALUES($1,$2,$3,4)',[testPeriod.id,'Staff A',criterion]);
+    await db.query("INSERT INTO self_evaluation_submissions(period_id,employee_id,status,submitted_at) VALUES($1,'Staff A','submitted',now())",[testPeriod.id]);
+    await login(ids.admin);await db.query("UPDATE self_evaluation_submissions SET status='returned',return_reason='Practice correction',returned_at=now() WHERE period_id=$1",[testPeriod.id]);
+    await login(ids.user);await db.query('UPDATE task_self_evaluations SET self_progress_score=4 WHERE period_id=$1',[testPeriod.id]);
+    await db.query("UPDATE self_evaluation_submissions SET status='submitted',resubmitted_at=now() WHERE period_id=$1",[testPeriod.id]);
+    await assert.rejects(db.query('UPDATE task_self_evaluations SET period_id=$1 WHERE period_id=$2',[other.id,testPeriod.id]),/immutable|policy/);
+    await login(ids.admin);await db.query("UPDATE assessment_periods SET status='manager_open' WHERE id=$1",[testPeriod.id]);
+    await login(ids.manager);await db.query('INSERT INTO task_manager_evaluations(period_id,employee_id,evaluator_id,task_id,manager_progress_score) VALUES($1,$2,$3,$4,4)',[testPeriod.id,'Staff A',ids.manager,ids.b]);
+    await db.query('INSERT INTO attribute_manager_evaluations(period_id,employee_id,evaluator_id,criterion_id,manager_score) VALUES($1,$2,$3,$4,5)',[testPeriod.id,'Staff A',ids.manager,criterion]);
+    await db.query("INSERT INTO manager_evaluation_submissions(period_id,employee_id,evaluator_id,status,submitted_at) VALUES($1,'Staff A',$2,'submitted',now())",[testPeriod.id,ids.manager]);
+    await assert.rejects(db.query('INSERT INTO task_manager_evaluations(period_id,employee_id,evaluator_id,task_id,manager_progress_score) VALUES($1,$2,$3,$4,4)',[testPeriod.id,'Staff B',ids.manager,ids.otherTask]),/policy/);
+    await db.query("INSERT INTO assessment_ai_summaries(period_id,employee_id,summary_scope,summary_text,generated_by) VALUES($1,'Staff A','employee_workload','TEST summary',$2)",[testPeriod.id,ids.manager]);
+    await login(ids.admin);const imported=(await db.query('INSERT INTO peer_review_imports(period_id) VALUES($1) RETURNING id',[testPeriod.id])).rows[0].id;
+    await db.query("INSERT INTO peer_review_results(import_id,period_id,employee_name,employee_id,overall_score) VALUES($1,$2,'Staff A','Staff A',4)",[imported,testPeriod.id]);
+    await db.query("INSERT INTO peer_review_summaries(period_id,employee_id,employee_name,reviewer_count,avg_overall_score) VALUES($1,'Staff A','Staff A',1,4)",[testPeriod.id]);
+    await assert.rejects(db.query("INSERT INTO peer_review_results(import_id,period_id,employee_name) VALUES($1,$2,'Wrong period')",[imported,other.id]),/same period/);
+    await db.query("INSERT INTO assessment_ai_summaries(period_id,employee_id,summary_scope,summary_text) VALUES($1,'Staff A','employee_workload','Other TEST summary')",[other.id]);
+    await db.query("UPDATE assessment_periods SET status='completed' WHERE id=$1",[testPeriod.id]);
+    const preview=await rpc('test_round_cleanup_preview',['assessment',testPeriod.id]);assert.equal(preview.can_delete,true);
+    assert.equal(preview.counts.task_self_evaluations,1);assert.equal(preview.counts.assessment_task_snapshots,3);assert.equal(preview.counts.assessment_ai_summaries,1);
+    await assert.rejects(rpc('test_round_cleanup_preview',['assessment',prod.id]),/Production/);
+    await rpc('delete_test_round',['assessment',testPeriod.id,testPeriod.title,preview.contents_token]);
+    assert.deepEqual((await db.query('SELECT * FROM task_self_evaluations WHERE period_id=$1',[prod.id])).rows,official);
+    assert.equal((await db.query('SELECT * FROM assessment_task_snapshots WHERE period_id=$1',[prod.id])).rows.length,1);
+    assert.equal((await db.query('SELECT * FROM assessment_ai_summaries WHERE period_id=$1',[other.id])).rows.length,1);
+    assert.deepEqual((await db.query('SELECT * FROM tasks ORDER BY id')).rows,tasksBefore);
+  }finally{await db.close();}
+});
+
+test('AS business fields survive reload, partial return, resubmission, promotion and atomic publication',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc,period}=await fixture(3);
+  try{
+    await db.query("UPDATE tasks SET time_per_occurrence_minutes=45,quantity_unit='document',frequency_count=20,frequency_unit='year',expected_quality='Original quality',service_recipients='Original recipients' WHERE id=$1",[ids.b]);
+    await rpc('as_revision_set_period_status',[period.id,'open',0]);
+    const request=(await db.query("SELECT * FROM as_revision_requests WHERE employee_id='Staff A'")).rows[0];
+    const snapshots=(await db.query('SELECT * FROM assessment_task_snapshots ORDER BY id')).rows;
+    await login(ids.user);
+    const created=await rpc('as_revision_add_task',[request.id,0,'New official proposal',null,true]);
+    let workspace=await rpc('as_revision_workspace',[request.id]);
+    const b=workspace.items.find(item=>item.source_task_id===ids.b);
+    assert.equal(b.original_business.quantity_unit,'document');assert.equal(b.original_business.frequency_unit,'year');
+    assert.equal(b.original_business.time_per_occurrence_minutes,45);
+    const quality='ถูกต้องครบถ้วน\nส่งมอบภายในกำหนด';
+    const recipients='บุคลากรภายใน\nหน่วยงานภายนอก';
+    Object.assign(b.business,{quantity_unit:'occurrence',expected_quality:quality,service_recipients:recipients});
+    const promoted=workspace.items.find(item=>item.source_task_id===ids.added);promoted.action='promote';
+    Object.assign(promoted.business,{weight:40,quantity_unit:'document',expected_quality:quality,service_recipients:recipients});
+    const proposal=workspace.items.find(item=>item.is_new);
+    Object.assign(proposal.business,{weight:20,quantity_unit:'person',expected_quality:quality,service_recipients:recipients});
+    workspace.items.find(item=>item.source_task_id===ids.c).business.weight=40;
+    let saved=await rpc('as_revision_save_draft',[request.id,created.draft_revision,JSON.stringify(workspace.items)]);
+    workspace=await rpc('as_revision_workspace',[request.id]);
+    const reloaded=workspace.items.find(item=>item.id===b.id);
+    assert.equal(reloaded.business.quantity_unit,'occurrence');assert.equal(reloaded.business.frequency_unit,'year');
+    assert.equal(reloaded.business.expected_quality,quality);assert.equal(reloaded.business.service_recipients,recipients);
+    const helpers=loadTs('utils/asRevision.ts',{'./supabase':{supabase:{}}});
+    assert.deepEqual(helpers.validateRevision(workspace.items,workspace.request.baseline).errors,[]);
+    for(const field of ['quantity_unit','expected_quality','service_recipients'])assert.ok(helpers.revisionDifferences(reloaded).some(([key])=>key===field));
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    const version1=(await rpc('as_revision_workspace',[request.id])).versions[0];
+    await login(ids.manager);await rpc('as_revision_review',[request.id,workspace.items.find(item=>item.source_task_id===ids.a).id,'approve','',1]);
+    await rpc('as_revision_review',[request.id,b.id,'return','Please clarify quality',1]);
+    await login(ids.user);workspace=await rpc('as_revision_workspace',[request.id]);
+    workspace.items.find(item=>item.id===b.id).business.expected_quality=quality+'\nตรวจทานก่อนส่ง';
+    saved=await rpc('as_revision_save_draft',[request.id,workspace.request.draft_revision,JSON.stringify(workspace.items)]);
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    workspace=await rpc('as_revision_workspace',[request.id]);
+    assert.deepEqual(workspace.versions.find(version=>version.version_no===1),version1);
+    assert.equal(workspace.items.find(item=>item.id===b.id).business.service_recipients,recipients);
+    await login(ids.manager);
+    for(const item of workspace.items.filter(item=>item.kind==='original'||item.action==='promote'))await rpc('as_revision_review',[request.id,item.id,'approve','Approved',2]);
+    assert.equal((await rpc('as_revision_workspace',[request.id])).request.status,'published');
+    await login(ids.admin);
+    for(const item of workspace.items.filter(item=>item.id===b.id||item.id===promoted.id||item.id===proposal.id)){
+      const live=(await db.query('SELECT * FROM tasks WHERE id=$1',[item.source_task_id])).rows[0];
+      for(const field of ['quantity_unit','expected_quality','service_recipients'])assert.equal(live[field],item.business[field]);
+      assert.equal(live.task_source,'as_original');
+    }
+    const liveB=(await db.query('SELECT * FROM tasks WHERE id=$1',[ids.b])).rows[0];
+    assert.equal(Number(liveB.time_per_occurrence_minutes),45);assert.equal(Number(liveB.weight),40);
+    assert.equal(liveB.as_business_history.at(-1).configuration.business.expected_quality,'Original quality');
+    const publication=(await db.query('SELECT * FROM as_revision_publications WHERE request_id=$1',[request.id])).rows[0];
+    assert.equal(publication.published_tasks.find(task=>task.id===ids.b).quantity_unit,'occurrence');
+    assert.equal(publication.previous_tasks.find(task=>task.id===ids.b).quantity_unit,'document');
+    assert.deepEqual((await db.query('SELECT * FROM assessment_task_snapshots ORDER BY id')).rows,snapshots);
+  }finally{await db.close();}
+});
+
+test('AS business migration preserves old submitted versions, legacy partial returns and hidden time values',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc,period}=await fixture(3,true,true,true,false);
+  try{
+    await db.query('UPDATE tasks SET time_per_occurrence_minutes=90 WHERE id=$1',[ids.b]);
+    await rpc('as_revision_set_period_status',[period.id,'open',0]);
+    const request=(await db.query("SELECT * FROM as_revision_requests WHERE employee_id='Staff A'")).rows[0];
+    await login(ids.user);await rpc('as_revision_submit',[request.id,0,true]);
+    const before=await rpc('as_revision_workspace',[request.id]);
+    await login(ids.admin);const otherRequest=(await db.query("SELECT * FROM as_revision_requests WHERE employee_id='Staff B'")).rows[0];
+    await login(ids.other);await rpc('as_revision_submit',[otherRequest.id,0,true]);
+    const otherBefore=await rpc('as_revision_workspace',[otherRequest.id]);
+    await db.exec('RESET ROLE');await db.exec(migration('20261110000000_as_revision_business_fields.sql'));
+    await login(ids.user);let workspace=await rpc('as_revision_workspace',[request.id]);
+    assert.deepEqual(workspace,before);
+    assert.equal(Object.hasOwn(workspace.items[0].business,'quantity_unit'),false);
+    // An already-submitted legacy version can publish directly, without resubmission/backfill.
+    await login(ids.admin);await rpc('as_revision_review',[otherRequest.id,otherBefore.items[0].id,'approve','',1]);
+    const otherPublished=await rpc('as_revision_workspace',[otherRequest.id]);
+    assert.equal(otherPublished.request.status,'published');assert.deepEqual(otherPublished.versions,otherBefore.versions);
+    assert.equal((await db.query('SELECT quantity_unit FROM tasks WHERE id=$1',[ids.otherTask])).rows[0].quantity_unit,null);
+    await login(ids.manager);const b=workspace.items.find(item=>item.source_task_id===ids.b);
+    await rpc('as_revision_review',[request.id,b.id,'return','New quality details',1]);
+    await login(ids.user);workspace=await rpc('as_revision_workspace',[request.id]);
+    const changes=structuredClone(workspace.items);
+    const edited=changes.find(item=>item.id===b.id);edited.business.expected_quality='รายละเอียดเพิ่มเติม\nตรวจสอบครบถ้วน';
+    delete edited.business.time_per_occurrence_minutes;
+    const saved=await rpc('as_revision_save_draft',[request.id,workspace.request.draft_revision,JSON.stringify(changes)]);
+    workspace=await rpc('as_revision_workspace',[request.id]);
+    assert.equal(workspace.items.find(item=>item.id===b.id).business.time_per_occurrence_minutes,90);
+    assert.deepEqual(workspace.versions,before.versions);assert.deepEqual(workspace.request.baseline,before.request.baseline);
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    await login(ids.manager);
+    for(const item of workspace.items.filter(item=>item.kind==='original'))await rpc('as_revision_review',[request.id,item.id,'approve','',2]);
+    await login(ids.admin);const live=(await db.query('SELECT * FROM tasks WHERE id=$1',[ids.b])).rows[0];
+    assert.equal(Number(live.time_per_occurrence_minutes),90);assert.equal(live.quantity_unit,null);
+    assert.equal(live.expected_quality,edited.business.expected_quality);
+    assert.deepEqual((await rpc('as_revision_workspace',[request.id])).versions.find(version=>version.version_no===1),before.versions[0]);
+  }finally{await db.close();}
+});
+
+test('AS business validation, late task selection, protected updates and fingerprint conflicts remain enforced',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
+  const {db,login,rpc,period}=await fixture(3);
+  try{
+    await rpc('as_revision_set_period_status',[period.id,'open',0]);
+    const request=(await db.query("SELECT * FROM as_revision_requests WHERE employee_id='Staff A'")).rows[0];
+    await login(ids.user);const late=await rpc('create_user_added_tasks',[JSON.stringify([{name:'Late activity',parent_id:ids.b}])]);
+    await login(ids.admin);await db.query("UPDATE tasks SET quantity_unit='person',expected_quality='Late quality',service_recipients='Late recipients' WHERE id=$1",[late.id]);
+    await login(ids.user);let workspace=await rpc('as_revision_workspace',[request.id]);
+    assert.equal(workspace.available_user_added_tasks[0].quantity_unit,'person');
+    let saved=await rpc('as_revision_sync_added_tasks',[request.id,0]);
+    workspace=await rpc('as_revision_workspace',[request.id]);
+    const lateItem=workspace.items.find(item=>item.source_task_id===late.id);lateItem.action='keep';
+    assert.equal(lateItem.original_business.expected_quality,'Late quality');assert.equal(lateItem.business.service_recipients,'Late recipients');
+    for(const change of [{quantity_unit:'year'},{quantity_unit:''},{quantity_unit:4},{expected_quality:{}},{service_recipients:[]},{time_per_occurrence_minutes:999}]){
+      const invalid=structuredClone(workspace.items);Object.assign(invalid.find(item=>item.source_task_id===ids.b).business,change);
+      await assert.rejects(rpc('as_revision_save_draft',[request.id,saved.draft_revision,JSON.stringify(invalid)]),/quantity unit|must be text|retained read-only/i);
+    }
+    for(const field of ['quantity_unit','expected_quality','service_recipients']){
+      await assert.rejects(rpc('update_own_as_original_task',[ids.b,JSON.stringify({[field]:'person'})]),/Protected or unknown/);
+      assert.equal((await db.query(`UPDATE tasks SET ${field}='person' WHERE id=$1 RETURNING id`,[ids.b])).rows.length,0);
+    }
+    await db.exec('RESET ROLE');
+    await db.exec(`CREATE FUNCTION test_unsafe_new_as_field(task_id uuid) RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ UPDATE public.tasks SET expected_quality='Bypass' WHERE id=task_id $$;
+      GRANT EXECUTE ON FUNCTION test_unsafe_new_as_field(uuid) TO authenticated;`);
+    await login(ids.user);await assert.rejects(rpc('test_unsafe_new_as_field',[ids.b]),/Protected AS fields/);
+    await login(ids.other);await assert.rejects(rpc('as_revision_save_draft',[request.id,saved.draft_revision,JSON.stringify(workspace.items)]),/Only the owner/);
+    await login(ids.manager);await assert.rejects(rpc('as_revision_save_draft',[request.id,saved.draft_revision,JSON.stringify(workspace.items)]),/Only the owner/);
+    await login(ids.user);saved=await rpc('as_revision_save_draft',[request.id,saved.draft_revision,JSON.stringify(workspace.items)]);
+    await rpc('as_revision_submit',[request.id,saved.draft_revision,true]);
+    await login(ids.admin);await db.query("UPDATE tasks SET expected_quality='Concurrent admin change' WHERE id=$1",[ids.b]);
+    await assert.rejects(db.query("UPDATE tasks SET quantity_unit='unsupported' WHERE id=$1",[ids.b]),/tasks_quantity_unit_check/);
+    await login(ids.manager);const originals=workspace.items.filter(item=>item.kind==='original');
+    for(const item of originals.slice(0,-1))await rpc('as_revision_review',[request.id,item.id,'approve','',1]);
+    await assert.rejects(rpc('as_revision_review',[request.id,originals.at(-1).id,'approve','',1]),/business\/ownership\/hierarchy conflict/);
+    assert.equal((await rpc('as_revision_workspace',[request.id])).publication,null);
+    await login(ids.admin);await db.query('UPDATE tasks SET expected_quality=NULL WHERE id=$1',[ids.b]);
+    await login(ids.manager);await rpc('as_revision_review',[request.id,originals.at(-1).id,'approve','',1]);
+    await login(ids.admin);const kept=(await db.query('SELECT * FROM tasks WHERE id=$1',[late.id])).rows[0];
+    assert.equal(kept.task_source,'user_added');assert.equal(Number(kept.weight),0);assert.equal(kept.quantity_unit,'person');
+  }finally{await db.close();}
+});
 
 test('upgrading existing submitted revisions backfills immutable sources and preserves versions/live tasks/FK retention',{skip:!process.env.MONTHLY_REVIEW_PGLITE_PATH},async()=>{
   const {db,login,rpc,period}=await fixture(3,false);
@@ -512,12 +890,85 @@ test('opening still rejects active employees without AS and rolls back when no a
   }finally{await db.close();}
 });
 
+test('revision feedback respects current version, return scope and immutable history',()=>{
+  const {makeWorkspace,ids:fixtureIds}=require('./fixtures/as-revision-ui.cjs');
+  const helpers=loadTs('utils/asRevisionFeedback.ts');
+  const workspace=makeWorkspace();const before=structuredClone(workspace);
+  const feedback=helpers.currentRevisionFeedback(workspace);
+  assert.deepEqual(feedback.returnedItems.map(item=>item.id),[workspace.items[1].id]);
+  assert.equal(feedback.overallReturn,undefined);
+  assert.equal(feedback.itemReturns.get(workspace.items[1].id).id,'event-5');
+  assert.equal(feedback.itemReturns.has(workspace.items[0].id),false);
+  assert.equal(feedback.overallComment.id,'event-4');
+  const timeline=helpers.revisionReviewTimeline(workspace);
+  assert.deepEqual(timeline.map(entry=>entry.id),['event-1','event-2','event-3','event-4','event-5','event-6']);
+  assert.equal(timeline[1].version.version_no,1);
+  assert.deepEqual(workspace,before);
+  workspace.reviews.push({...workspace.reviews[4],id:'legacy',version_id:null,comment:'Unlinked return',created_at:'2026-12-04T10:00:00Z'});
+  assert.equal(helpers.currentRevisionFeedback(workspace).itemReturns.get(workspace.items[1].id).id,'event-5');
+  assert.equal(helpers.revisionReviewTimeline(workspace).at(-1).version,undefined);
+  workspace.versions.find(version=>version.id===fixtureIds.v2).items[1].business.name='Name at submission';
+  workspace.items[1].business.name='Unsaved rename';
+  assert.equal(helpers.revisionReviewTimeline(workspace).find(entry=>entry.id==='event-5').item.business.name,'Name at submission');
+  workspace.request.status='submitted';
+  assert.equal(helpers.currentRevisionFeedback(workspace).returnedItems.length,0);
+  assert.equal(helpers.currentRevisionFeedback(workspace).itemReturns.size,0);
+  workspace.request.current_version=3;
+  assert.equal(helpers.currentRevisionFeedback(workspace).overallComment,undefined);
+});
+
+test('overall and task returns use latest matching scope; ordinary comments never imply return',()=>{
+  const {makeWorkspace}=require('./fixtures/as-revision-ui.cjs');
+  const helpers=loadTs('utils/asRevisionFeedback.ts');const workspace=makeWorkspace({overall:true});
+  let feedback=helpers.currentRevisionFeedback(workspace);
+  assert.equal(feedback.returnedItems.length,3);assert.equal(feedback.overallReturn.id,'event-5');
+  assert.ok([...feedback.itemReturns.values()].every(event=>event.id==='event-5'));
+  workspace.reviews.push({...workspace.reviews[4],id:'new-specific',item_id:workspace.items[1].id,created_at:'2026-12-04T10:00:00Z'});
+  feedback=helpers.currentRevisionFeedback(workspace);
+  assert.equal(feedback.itemReturns.get(workspace.items[1].id).id,'new-specific');
+  assert.equal(feedback.itemReturns.get(workspace.items[0].id).id,'event-5');
+  workspace.items[0].review_status='approved';
+  assert.equal(helpers.currentRevisionFeedback(workspace).itemReturns.has(workspace.items[0].id),false);
+  workspace.request.status='submitted';workspace.reviews=workspace.reviews.filter(event=>event.action==='comment');
+  feedback=helpers.currentRevisionFeedback(workspace);assert.equal(feedback.returnedItems.length,0);assert.equal(feedback.overallReturn,undefined);
+  const noEvents={...workspace,reviews:[]};
+  assert.equal(helpers.revisionReviewTimeline(noEvents).length,2);
+  assert.equal(helpers.revisionActionLabel('publish',true),'Test AS simulated');
+  assert.equal(helpers.revisionActionLabel('publish',false),'AS published');
+});
+
+test('return widgets render reasons, timestamps, permitted names, links and complete chronological history',()=>{
+  const {makeWorkspace,ids:fixtureIds}=require('./fixtures/as-revision-ui.cjs');
+  const workspace=makeWorkspace();const widgets=loadTs('components/as-revisions/RevisionFeedback.tsx');
+  const {renderToStaticMarkup}=require('react-dom/server');
+  let chosen;const summary=widgets.ReturnedSummary({workspace,names:{},onTask:item=>chosen=item});
+  const html=renderToStaticMarkup(summary);
+  assert.match(html,/Returned for Revision/);assert.match(html,/1<!-- --> งานที่ต้องแก้ไข|1<\/strong> งานที่ต้องแก้ไข/);
+  assert.doesNotMatch(html,/OLD feedback/);
+  const link=uiElements(summary).find(node=>node.type==='a');let prevented=false;
+  link.props.onClick({preventDefault(){prevented=true;}});
+  assert.ok(prevented);assert.equal(chosen.id,workspace.items[1].id);assert.equal(link.props.href,'#'+widgets.revisionTaskAnchor(chosen.id));
+  const reason=renderToStaticMarkup(widgets.TaskReturnFeedback({event:workspace.reviews[4],names:{[fixtureIds.manager]:'Manager A'}}));
+  assert.match(reason,/Task return reason/);assert.match(reason,/Manager A/);assert.match(reason,/datetime="2026-12-03T09:00:00Z"/i);
+  const history=renderToStaticMarkup(widgets.RevisionHistory({workspace,names:{}}));
+  assert.match(history,/OLD feedback/);assert.match(history,/Previous version/);assert.match(history,/Name unavailable/);
+  assert.match(history,/Task:/);assert.match(history,/Overall/);assert.match(history,/Comment added/);
+  assert.ok(history.indexOf('OLD feedback')<history.indexOf('ความคิดเห็นเพิ่มเติม'));
+  assert.match(renderToStaticMarkup(widgets.TaskReturnFeedback({names:{},returned:true})),/No version-linked return reason/);
+});
+
 function uiHarness(workspace,profile,props,options={}){
-  const slots=[];let cursor=0;let effects=[];const calls=[];const routes=[];
+  const slots=[];let cursor=0;let effects=[];const calls=[];const routes=[];const queries=[];
   const hooks={useState(initial){const index=cursor++;if(!slots[index])slots[index]={value:typeof initial==='function'?initial():initial};return [slots[index].value,value=>{slots[index].value=typeof value==='function'?value(slots[index].value):value;}];},
     useEffect(fn,deps){const index=cursor++;if(!slots[index]||deps.some((value,i)=>value!==slots[index].deps[i])){slots[index]={deps};effects.push(fn);}}};
-  const client={auth:{getUser:async()=>({data:{user:{id:profile.id}}})},from(table){return {select(){return this;},eq(){return this;},order(){return this;},range(){return this;},maybeSingle:async()=>({data:profile}),then(resolve){return Promise.resolve({data:options.rows?.[table]??[]}).then(resolve);}};},
+  const client={auth:{getUser:async()=>({data:{user:{id:profile.id}}})},from(table){const filters={};return {select(){return this;},eq(key,value){filters[key]=value;return this;},in(key,values){filters[key]=values;return this;},order(){return this;},range(){return this;},maybeSingle:async()=>({data:profile}),then(resolve){queries.push({table,filters});return Promise.resolve(options.queryErrors?.[table]?{error:{message:options.queryErrors[table]}}:{data:options.rows?.[table]??[]}).then(resolve);}};},
     async rpc(name,args){calls.push({name,args});if(name==='as_revision_save_draft'){workspace.items=workspace.items.map(item=>({...item,...args.item_changes.find(change=>change.id===item.id)}));workspace.request.draft_revision++;}
+      if(name==='as_revision_employee_inbox_metadata'){
+        if(options.metadataError)return {error:{message:options.metadataError}};
+        const periods=options.rows?.as_revision_periods??[];
+        const own=(options.rows?.as_revision_requests??[]).filter(request=>request.employee_profile_id===profile.id);
+        return {data:options.inboxMetadata??{has_periods:periods.length>0,periods,request_editability:Object.fromEntries(own.map(request=>[request.id,true])),own_request_count:own.length,server_now:'2026-12-04T00:00:00Z'}};
+      }
       if(name==='as_revision_add_task'){workspace.items.push({id:'new-proposal',request_id:workspace.request.id,source_task_id:'new-planned-id',parent_task_id:args.target_parent_id,kind:'user_added',action:args.make_official?'promote':'keep',is_new:true,original_business:{},business:{name:args.job_name,weight:0,start_date:null,end_date:null,is_recurring:false,priority:'Medium'},review_status:'pending'});workspace.request.draft_revision++;}
       if(name==='as_revision_sync_added_tasks'){for(const {id,parent_id,...business} of workspace.available_user_added_tasks??[])workspace.items.push({id:id+'-item',source_task_id:id,parent_task_id:parent_id,kind:'user_added',action:'exclude',original_business:business,business,review_status:'pending'});workspace.available_user_added_tasks=[];workspace.request.draft_revision++;}
       if(name==='as_revision_delete_period')return options.deleteError?{error:{message:options.deleteError}}:{data:args.target_period_id};
@@ -525,13 +976,252 @@ function uiHarness(workspace,profile,props,options={}){
       if(name==='as_revision_delete_unpublished_period')return options.cleanupError?{error:{message:options.cleanupError}}:{data:args.target_period_id};
       return {data:name==='as_revision_workspace'?structuredClone(workspace):workspace.request};}};
   const router={replace(path){routes.push(path);},push(path){routes.push(path);}};
-  const Component=loadTs('components/as-revisions/AsRevision.tsx',{react:{...require('react'),...hooks},'next/link':{__esModule:true,default:props=>require('react').createElement('a',props)},'next/navigation':{useParams:()=>options.params??({request_id:workspace.request.id}),useRouter:()=>router},'../../utils/supabase':{supabase:client},'./supabase':{supabase:client}})[options.component??'RevisionWorkspacePage'];
-  return {calls,routes,render(){cursor=0;const tree=Component(props);const pending=effects;effects=[];pending.forEach(effect=>effect());return tree;}};
+  const Component=loadTs('components/as-revisions/AsRevision.tsx',{react:{...require('react'),...hooks},'next/link':{__esModule:true,default:props=>require('react').createElement('a',props)},'next/navigation':{useParams:()=>options.params??({request_id:workspace.request.id}),useRouter:()=>router},'../../utils/supabase':{supabase:client},'../utils/supabase':{supabase:client},'./supabase':{supabase:client}})[options.component??'RevisionWorkspacePage'];
+  return {calls,routes,queries,render(){cursor=0;const tree=Component(props);const pending=effects;effects=[];pending.forEach(effect=>effect());return tree;}};
 }
 function uiElements(tree){if(!tree||typeof tree!=='object')return [];if(Array.isArray(tree))return tree.flatMap(uiElements);return [tree,...uiElements(tree.props?.children)];}
 function uiText(tree){return tree==null||typeof tree==='boolean'?'':typeof tree!=='object'?String(tree):Array.isArray(tree)?tree.map(uiText).join(''):uiText(tree.props?.children);}
 function uiButton(tree,label){return uiElements(tree).find(node=>node.type==='button'&&uiText(node)===label);}
 async function settleUi(harness){let tree;for(let i=0;i<8;i++){tree=harness.render();await new Promise(resolve=>setImmediate(resolve));}return tree;}
+
+test('period setup defaults to All Rounds and always retains the selected Test period with one notice',async()=>{
+  const {makeWorkspace,profiles}=require('./fixtures/as-revision-ui.cjs');const workspace=makeWorkspace();
+  const admin=profiles.find(profile=>profile.role==='admin');
+  const draft={...workspace.period,status:'draft'};
+  const rows={as_revision_periods:[draft,{...draft,id:'prod',title:'Production',period_type:'production'}],as_revision_requests:[]};
+  const list=uiHarness({},admin,{}, {component:'RevisionPeriods',params:{},rows});let tree=await settleUi(list);
+  const typeSelect=()=>uiElements(tree).find(node=>node.type==='label'&&uiText(node).startsWith('Period Type')).props.children.find(child=>child?.type==='select');
+  assert.equal(typeSelect().props.value,'all');
+  assert.equal(uiElements(tree).filter(node=>node.type==='tr'&&node.props.children?.some?.(child=>child?.type==='td')).length,2);
+  const detail=uiHarness({},admin,{}, {component:'RevisionPeriods',params:{period_id:draft.id},rows});tree=await settleUi(detail);
+  assert.equal(typeSelect().props.value,'test');assert.match(uiText(tree),/Selected Period/);
+  assert.equal(uiElements(tree).filter(node=>node.type?.name==='TestRoundNotice'&&node.props.period?.period_type==='test').length,1);
+  assert.match(uiText(tree),/เปิดรอบเพื่อบันทึกฐานงาน AS/);
+  typeSelect().props.onChange({target:{value:'production'}});tree=detail.render();
+  assert.ok(uiElements(tree).some(node=>node.type==='tr'&&node.props['aria-current']==='true'&&uiText(node).includes(draft.title)));
+  const employeeTable=uiElements(tree).find(node=>node.type?.name==='RequestTable');
+  assert.match(employeeTable.props.emptyMessage,/Open this period to capture/);
+  const opened=uiHarness({},admin,{}, {component:'RevisionPeriods',params:{period_id:draft.id},rows:{...rows,as_revision_periods:[{...draft,status:'open'}],as_revision_requests:[workspace.request]}});
+  assert.match(uiText(await settleUi(opened)),/Employees \/ requests1/);
+});
+
+test('returned workspace keeps other scopes locked, jumps to the correct task and hides actionable feedback on old versions',async()=>{
+  const {makeWorkspace,profiles,ids:fixtureIds}=require('./fixtures/as-revision-ui.cjs');
+  const workspace=makeWorkspace();const user=profiles.find(profile=>profile.role==='user');
+  const oldDocument=global.document;const actions=[];
+  global.document={getElementById(id){actions.push(id);return {querySelector(selector){actions.push(selector);return {setAttribute(...args){actions.push(args);}};},scrollIntoView(){actions.push('scroll');},focus(){actions.push('focus');}};}};
+  try{
+    const harness=uiHarness(workspace,user,{}, {rows:{profiles:[user]}});let tree=await settleUi(harness);
+    const task=id=>uiElements(tree).find(node=>node.type==='article'&&node.props['data-revision-task']===id);
+    const fields=node=>uiElements(node).filter(child=>child.type==='input'&&child.props.required);
+    assert.ok(fields(task(workspace.items[0].source_task_id)).every(input=>input.props.disabled));
+    assert.equal(fields(task(workspace.items[1].source_task_id))[0].props.disabled,false);
+    assert.equal(uiElements(task(workspace.items[1].source_task_id)).filter(node=>node.type?.name==='TaskReturnFeedback').length,1);
+    const summary=uiElements(tree).find(node=>node.type?.name==='ReturnedSummary');
+    assert.ok(summary);summary.props.onTask(workspace.items[1]);
+    assert.deepEqual(actions,['revision-job-'+workspace.items[1].id,':scope > details',['open',''],'scroll','focus']);
+    assert.ok(harness.queries.some(query=>query.table==='profiles'&&Array.isArray(query.filters.id)));
+    const version=uiElements(tree).find(node=>node.type==='label'&&uiText(node).startsWith('Version'));
+    uiElements(version).find(node=>node.type==='select').props.onChange({target:{value:fixtureIds.v1}});tree=harness.render();
+    assert.equal(uiElements(tree).some(node=>node.type?.name==='ReturnedSummary'||node.type?.name==='TaskReturnFeedback'),false);
+    assert.ok(uiElements(tree).some(node=>node.type?.name==='RevisionHistory'));
+    assert.equal(uiElements(tree).some(node=>node.type==='input'&&node.props.required&&!node.props.disabled),false);
+  }finally{global.document=oldDocument;}
+});
+
+test('test-round helpers keep default selection official, mark exports and AI, and leave scoring formulas unchanged',()=>{
+  const h=loadTs('utils/periodType.ts');
+  const production={id:'official',title:'Official',status:'self_open',self_start_at:'2020-01-01'};
+  const practice={...production,id:'practice',title:'Practice',period_type:'test',self_start_at:'2026-01-01'};
+  assert.deepEqual(h.periodsOfType([production,practice]),[production]);assert.deepEqual(h.periodsOfType([production,practice],'test'),[practice]);
+  const assessment=loadTs('utils/assessment.ts');assert.equal(assessment.getCurrentAssessmentPeriod([practice,production]).id,'official');
+  assert.equal(assessment.getCurrentAssessmentPeriod([practice]),null);
+  assert.deepEqual(h.assessmentExportMetadata(production),{period_title:'Official'});
+  assert.match(h.assessmentExportMetadata(practice).period_title,/TEST/);assert.equal(h.assessmentExportMetadata(practice).period_type,'test');
+  assert.equal(h.assessmentExportFilename(production),'assessment_summary_official.csv');assert.equal(h.assessmentExportFilename(practice),'TEST_assessment_summary_practice.csv');
+  const ai=loadTs('utils/aiSummary.ts');const args={period:production,employeeId:'Staff A',snapshots:[],taskEvaluations:[],supplementaryTasks:[],summaryScope:'employee_workload'};
+  assert.doesNotMatch(ai.buildAiSummaryPrompt(args),/TEST ROUND/);assert.match(ai.buildAiSummaryPrompt({...args,period:practice}),/TEST ROUND.*not an official/);
+  const scoring=loadTs('utils/scoring.ts');const task={id:'task',name:'AS',weight:100,counts_toward_assessment:true,task_source:'as_original'};
+  const answers=[{task_id:'task',self_progress_score:4}];
+  const officialScore=scoring.calculateTotalWorkloadContribution(answers,[task],{...production,workload_factor:0.7});
+  assert.ok(officialScore>0);
+  assert.equal(officialScore,scoring.calculateTotalWorkloadContribution(answers,[task],{...practice,workload_factor:0.7}));
+  const ui=loadTs('components/PeriodType.tsx');assert.equal(ui.TestRoundNotice({period:production}),null);
+  assert.match(uiText(ui.TestRoundNotice({period:practice})),/TEST/);
+  let chosen;const selector=ui.PeriodTypeSelector({value:'production',onChange:value=>chosen=value});
+  const options=uiElements(selector).filter(node=>node.type==='input');assert.equal(options.length,2);
+  options.find(node=>node.props.value==='test').props.onChange();assert.equal(chosen,'test');
+  assert.equal(ui.PeriodTypeSelector({value:'test',disabled:true,onChange(){}}).props.disabled,true);
+});
+
+test('Admin/Manager AS inbox retains type, employee, status and team filters; test setup needs no user selection',async()=>{
+  const previousWindow=global.window;global.window={addEventListener(){},removeEventListener(){}};
+  try{
+    const production={id:'production',title:'Production',year:2027,cycle:'Annual',status:'open'};
+    const practice={...production,id:'test',title:'Practice',period_type:'test'};
+    const rows={as_revision_periods:[production,practice],as_revision_requests:[{id:'prod-request',period_id:'production',employee_id:'Staff A',status:'draft'},{id:'test-request',period_id:'test',employee_id:'Staff A',status:'draft'}]};
+    for(const role of ['admin','manager']){
+      const harness=uiHarness({}, {id:role==='admin'?ids.admin:ids.manager,role}, {review:true}, {component:'RevisionRequests',params:{},rows});
+      let tree=await settleUi(harness);
+      const base=role==='admin'?'/admin/as-revisions/reviews/':'/manager/as-revisions/';
+      const requestTable=()=>{const table=uiElements(tree).find(node=>node.type?.name==='RequestTable');return table.type(table.props);};
+      assert.ok(uiElements(requestTable()).some(node=>node.props?.href===base+'prod-request'));
+      assert.equal(uiElements(requestTable()).some(node=>node.props?.href===base+'test-request'),false);
+      for(const label of ['Employee','Status','Team'])assert.ok(uiElements(tree).some(node=>node.type==='label'&&uiText(node).startsWith(label)));
+      const filter=uiElements(tree).find(node=>node.type?.name==='PeriodTypeFilter');assert.equal(filter.props.value,'production');
+      filter.props.onChange('test');tree=harness.render();
+      assert.ok(uiElements(requestTable()).some(node=>node.props?.href===base+'test-request'));
+      assert.equal(uiElements(requestTable()).some(node=>node.props?.href===base+'prod-request'),false);
+      assert.match(uiText(requestTable()),/\[TEST\] Practice/);
+      const employee=uiElements(tree).find(node=>node.type==='label'&&uiText(node).startsWith('Employee'));
+      uiElements(employee).find(node=>node.type==='input').props.onChange({target:{value:'Missing employee'}});tree=harness.render();
+      assert.match(uiText(requestTable()),/No records match the selected review filters/);
+    }
+    const setup=uiHarness({}, {id:ids.admin,role:'admin'}, {}, {component:'RevisionPeriods',params:{},rows:{}});
+    let tree=await settleUi(setup);uiButton(tree,'Create revision period').props.onClick();tree=setup.render();
+    const selector=uiElements(tree).find(node=>node.type?.name==='PeriodTypeSelector');assert.equal(selector.props.disabled,false);
+    selector.props.onChange('test');tree=setup.render();
+    assert.equal(uiText(tree).includes('Eligible employees'),false);assert.equal(uiText(tree).includes('Eligible teams'),false);
+    assert.ok(uiElements(tree).some(node=>node.type?.name==='TestRoundNotice'&&node.props.period?.period_type==='test'));
+  }finally{global.window=previousWindow;}
+});
+
+test('employee AS inbox automatically shows own Test and Production requests, without type/employee/team/status filters',async()=>{
+  const previousWindow=global.window;global.window={addEventListener(){},removeEventListener(){}};
+  try{
+    const period={id:'prod',title:'Production',status:'open',starts_at:'2020-01-01',ends_at:'2099-01-01',initialized:true};
+    const practice={...period,id:'test',title:'Practice',period_type:'test'};
+    const own=id=>({id:id+'-request',period_id:id,employee_profile_id:ids.user,employee_id:'Staff A',status:'draft',edit_until:null});
+    const rows={as_revision_periods:[period,practice],as_revision_requests:[own('prod'),own('test'),{...own('test'),id:'not-mine',employee_profile_id:ids.other,employee_id:'Staff B'}]};
+    const harness=uiHarness({}, {id:ids.user,role:'user'}, {}, {component:'RevisionRequests',params:{},rows});let tree=await settleUi(harness);
+    const table=()=>{const node=uiElements(tree).find(node=>node.type?.name==='EmployeeRequestTable');return node.type(node.props);};
+    const links=()=>uiElements(table()).filter(node=>node.props?.href);
+    assert.deepEqual(links().map(node=>node.props.href),['/employee/as-revisions/prod-request','/employee/as-revisions/test-request']);
+    assert.ok(links().every(node=>uiText(node)==='Continue Editing'));
+    assert.equal(uiElements(tree).some(node=>node.type?.name==='PeriodTypeFilter'),false);
+    for(const label of ['Employee','Team','Status'])assert.equal(uiElements(tree).some(node=>node.type==='label'&&uiText(node).startsWith(label)),false);
+    assert.ok(uiElements(table()).some(node=>node.type?.name==='RevisionBadge'&&node.props.status==='TEST'));
+    assert.equal(uiText(table()).includes('Staff B'),false);assert.equal(harness.queries.some(query=>['teams','as_revision_items'].includes(query.table)),false);
+    assert.ok(harness.queries.filter(query=>query.table==='as_revision_requests').every(query=>query.filters.employee_profile_id===ids.user));
+    assert.equal(harness.calls.some(call=>call.name==='as_revision_set_period_status'),false);
+    for(let count=0;count<2;count++){uiButton(tree,'Refresh').props.onClick();tree=await settleUi(harness);assert.equal(links().length,2);}
+    const periodLabel=uiElements(tree).find(node=>node.type==='label'&&uiText(node).startsWith('Period'));
+    uiElements(periodLabel).find(node=>node.type==='select').props.onChange({target:{value:'test'}});tree=harness.render();
+    assert.deepEqual(links().map(node=>node.props.href),['/employee/as-revisions/test-request']);
+    const onlyTest=uiHarness({}, {id:ids.user,role:'user'}, {}, {component:'RevisionRequests',params:{},rows:{as_revision_periods:[practice],as_revision_requests:[own('test')]}});
+    const testTree=await settleUi(onlyTest);assert.ok(uiElements(testTree).some(node=>node.type?.name==='EmployeeRequestTable'));
+    assert.equal(uiElements(testTree).some(node=>node.type==='select'),false);
+  }finally{global.window=previousWindow;}
+});
+
+test('employee AS inbox distinguishes capture states, filter misses, API errors and zero-row RLS failures',async()=>{
+  const previousWindow=global.window;global.window={addEventListener(){},removeEventListener(){}};
+  try{
+    const base={id:'test',title:'Practice',period_type:'test',status:'draft',starts_at:'2020-01-01',ends_at:'2099-01-01',initialized:false};
+    const metadata=(periods,has=true,count=0)=>({has_periods:has,periods,own_request_count:count,request_editability:{},server_now:'2026-12-04T00:00:00Z'});
+    const options={component:'RevisionRequests',params:{},rows:{as_revision_requests:[]}};
+    for(const [m,message] of [[metadata([],false),/ยังไม่มีรอบ AS Revision ที่สร้างขึ้น/],[metadata([]),/คุณได้รับสิทธิ์/],
+      [metadata([base]),/ยังไม่ได้เปิดใช้งาน/],[metadata([{...base,status:'open',initialized:true}]),/เปิดรอบแล้ว แต่ยังไม่มี request/],
+      [metadata([{...base,status:'closed',initialized:true}]),/รอบนี้ปิดแล้ว/]]){
+      const harness=uiHarness({}, {id:ids.user,role:'user'}, {}, {...options,inboxMetadata:m});
+      assert.match(uiText(await settleUi(harness)),message);
+    }
+    for(const errorOptions of [{queryErrors:{as_revision_requests:'Request SELECT RLS denied'}},
+      {metadataError:'Metadata API failed'}, {inboxMetadata:metadata([base],true,1)}]){
+      const harness=uiHarness({}, {id:ids.user,role:'user'}, {}, {...options,...errorOptions});const tree=await settleUi(harness);
+      assert.ok(uiElements(tree).some(node=>node.props?.role==='alert'));assert.doesNotMatch(uiText(tree),/ยังไม่มีร่าง|No AS revisions available/);
+    }
+    const own={id:'own',period_id:'test',employee_profile_id:ids.user,employee_id:'Staff A',status:'submitted'};
+    const pending={...base,id:'pending',title:'Pending period'};
+    const h=uiHarness({}, {id:ids.user,role:'user'}, {}, {...options,rows:{as_revision_periods:[base,pending],as_revision_requests:[own]}});
+    let tree=await settleUi(h);uiElements(tree).find(node=>node.type==='select').props.onChange({target:{value:'pending'}});tree=h.render();
+    assert.match(uiText(tree),/No records match the selected period/);assert.match(uiText(tree),/ยังไม่ได้เปิดใช้งาน/);
+  }finally{global.window=previousWindow;}
+});
+
+test('employee editing availability preserves read-only requests and explicit admin extensions',async()=>{
+  const helper=loadTs('utils/asRevision.ts',{'./supabase':{supabase:{}}});const now=new Date('2026-12-04T00:00:00Z');
+  const period={status:'open',starts_at:'2026-01-01',ends_at:'2027-01-01'};
+  const request={status:'draft',can_edit:true,edit_until:null};
+  assert.equal(helper.revisionEditingAvailability(request,period,now).editable,true);
+  for(const status of ['submitted','published_test','published','cancelled'])assert.equal(helper.revisionEditingAvailability({...request,status},period,now).editable,false);
+  assert.match(helper.revisionEditingAvailability({...request,can_edit:false},{...period,status:'closed'},now).label,/closed/);
+  assert.match(helper.revisionEditingAvailability({...request,can_edit:false},{...period,starts_at:'2098-01-01'},now).label,/has not started/);
+  assert.match(helper.revisionEditingAvailability({...request,can_edit:false},{...period,ends_at:'2025-01-01'},now).label,/ended/);
+  assert.equal(helper.revisionEditingAvailability({...request,can_edit:false},period,now).editable,false);
+  assert.equal(helper.revisionEditingAvailability({...request,edit_until:'2026-12-05'}, {...period,status:'closed'},now).editable,true);
+  assert.equal(helper.revisionEditingAvailability({...request,can_edit:false,edit_until:'2026-12-05'},period,now).editable,false);
+  const previousWindow=global.window;global.window={addEventListener(){},removeEventListener(){}};
+  try{
+    const periods=[{...period,id:'closed',title:'Closed Test',period_type:'test',status:'closed',initialized:true},
+      {...period,id:'past',title:'Past Test',period_type:'test',ends_at:'2025-01-01',initialized:true},
+      {...period,id:'submitted',title:'Submitted Test',period_type:'test',initialized:true},
+      {...period,id:'published',title:'Published Test',period_type:'test',initialized:true}];
+    const requests=periods.map(p=>({id:p.id,period_id:p.id,employee_profile_id:ids.user,employee_id:'Staff A',status:p.id==='submitted'?'submitted':p.id==='published'?'published_test':'draft'}));
+    const h=uiHarness({}, {id:ids.user,role:'user'}, {}, {component:'RevisionRequests',params:{},rows:{as_revision_periods:periods,as_revision_requests:requests},
+      inboxMetadata:{has_periods:true,periods,own_request_count:4,request_editability:{},server_now:now.toISOString()}});
+    const tree=await settleUi(h);const node=uiElements(tree).find(n=>n.type?.name==='EmployeeRequestTable');const table=node.type(node.props);
+    assert.equal(uiElements(table).filter(n=>n.props?.href).length,4);assert.ok(uiElements(table).filter(n=>n.props?.href).every(n=>uiText(n)==='View'));
+    assert.match(uiText(table),/closed/);assert.match(uiText(table),/ended/);assert.match(uiText(table),/submitted/);assert.match(uiText(table),/published test/);
+  }finally{global.window=previousWindow;}
+});
+
+test('test cleanup UI requires preview and exact title, and clears stale confirmation on errors',async()=>{
+  let slots=[],cursor=0;const calls=[];let fail=false,deleted=0;
+  const hooks={useState(initial){const index=cursor++;if(!slots[index])slots[index]={value:initial};return [slots[index].value,value=>slots[index].value=typeof value==='function'?value(slots[index].value):value];}};
+  const client={async rpc(name,args){calls.push({name,args});if(name==='test_round_cleanup_preview')return {data:{title:'Practice',counts:{drafts:1},contents_token:'token',can_delete:true}};return fail?{error:{message:'Test data changed; preview again'}}:{data:'period'};}};
+  const Component=loadTs('components/TestRoundCleanup.tsx',{react:{...require('react'),...hooks},'../utils/supabase':{supabase:client}}).default;
+  const render=()=>{cursor=0;return Component({kind:'assessment',periodId:'period',onDeleted(){deleted++;}});};
+  let tree=render();assert.equal(uiButton(tree,'Delete Test Round permanently'),undefined);
+  await uiButton(tree,'Preview test cleanup').props.onClick();tree=render();assert.equal(uiButton(tree,'Delete Test Round permanently').props.disabled,true);
+  uiElements(tree).find(node=>node.type==='input').props.onChange({target:{value:'Wrong'}});tree=render();
+  await uiElements(tree).find(node=>node.type==='form').props.onSubmit({preventDefault(){}});assert.equal(calls.length,1);
+  uiElements(tree).find(node=>node.type==='input').props.onChange({target:{value:'Practice'}});tree=render();fail=true;
+  await uiElements(tree).find(node=>node.type==='form').props.onSubmit({preventDefault(){}});tree=render();assert.match(uiText(tree),/preview again/);assert.equal(deleted,0);
+  assert.equal(uiButton(tree,'Delete Test Round permanently'),undefined);fail=false;
+  await uiButton(tree,'Preview test cleanup').props.onClick();tree=render();uiElements(tree).find(node=>node.type==='input').props.onChange({target:{value:'Practice'}});tree=render();
+  await uiElements(tree).find(node=>node.type==='form').props.onSubmit({preventDefault(){}});assert.equal(deleted,1);
+  assert.deepEqual(calls.at(-1).args,{module_kind:'assessment',target_period_id:'period',confirmation_title:'Practice',expected_contents_token:'token'});
+});
+
+test('AS business form separates quantity and period units, saves Thai multiline text and highlights comparison changes',async()=>{
+  const task={id:'task',name:'Original AS',weight:100,task_source:'as_original',time_per_occurrence_minutes:60,frequency_count:20,frequency_unit:'year'};
+  const item={id:'item',source_task_id:'task',request_id:'request',parent_task_id:null,kind:'original',action:'original',business:{...task},original_business:{...task},review_status:'pending'};
+  const workspace={request:{id:'request',employee_id:'Staff A',baseline:[task],status:'draft',draft_revision:0,current_version:0},period:{title:'Annual AS',weight_target:100},items:[item],versions:[],reviews:[],publication:null,can_edit:true,can_review:false};
+  const harness=uiHarness(workspace,{id:ids.user,role:'user'},{});let tree=await settleUi(harness);
+  const control=(label,type)=>uiElements(uiElements(tree).find(node=>node.type==='label'&&uiText(node).startsWith(label))).find(node=>node.type===type);
+  assert.equal(uiElements(tree).some(node=>node.type==='label'&&uiText(node).includes('Time per occurrence')),false);
+  assert.equal(control('หน่วยของปริมาณงาน','select').props.value,'');
+  assert.deepEqual(uiElements(control('หน่วยของปริมาณงาน','select')).filter(node=>node.type==='option').map(node=>node.props.value),['','document','occurrence','person']);
+  control('หน่วยของปริมาณงาน','select').props.onChange({target:{value:'document'}});tree=harness.render();
+  assert.equal(control('Frequency unit','select').props.value,'year');
+  control('Frequency unit','select').props.onChange({target:{value:'semester'}});tree=harness.render();
+  assert.equal(control('หน่วยของปริมาณงาน','select').props.value,'document');
+  const quality='ข้อมูลถูกต้อง\nส่งตามกำหนด';const recipients='นักศึกษา\nหน่วยงานภายใน';
+  const qualityField=control('คุณภาพที่คาดหวัง','textarea');assert.equal(qualityField.props.rows,3);assert.match(qualityField.props.placeholder,/เกณฑ์คุณภาพ/);
+  qualityField.props.onChange({target:{value:quality}});tree=harness.render();
+  control('บุคคล/หน่วยงานที่รับบริการ','textarea').props.onChange({target:{value:recipients}});tree=harness.render();
+  await uiButton(tree,'Save Draft').props.onClick();tree=harness.render();
+  const saved=harness.calls.find(call=>call.name==='as_revision_save_draft').args.item_changes[0].business;
+  assert.equal(saved.quantity_unit,'document');assert.equal(saved.frequency_unit,'semester');assert.equal(saved.time_per_occurrence_minutes,60);
+  assert.equal(saved.expected_quality,quality);assert.equal(saved.service_recipients,recipients);
+  assert.equal(control('คุณภาพที่คาดหวัง','textarea').props.value,quality);
+  const compare=uiHarness(workspace,{id:ids.user,role:'user'},{compare:true});const comparison=await settleUi(compare);
+  for(const [label,value] of [['หน่วยของปริมาณงาน','ฉบับ'],['คุณภาพที่คาดหวัง (Expected Quality)',quality],['บุคคล/หน่วยงานที่รับบริการ (Service Recipients)',recipients]]){
+    const entries=uiElements(comparison).filter(node=>node.type==='div'&&uiElements(node).some(child=>child.type==='dt'&&uiText(child)===label)&&uiElements(node).filter(child=>child.type==='dt').length===1);
+    assert.equal(entries.length,2);assert.equal(entries[0].props.className,'changed');assert.equal(entries[1].props.className,'changed');
+    assert.equal(uiText(uiElements(entries[0]).find(node=>node.type==='dd')),'-');
+    assert.equal(uiText(uiElements(entries[1]).find(node=>node.type==='dd')),value);
+  }
+  const helpers=loadTs('utils/asRevision.ts',{'./supabase':{supabase:{}}});
+  assert.equal(helpers.revisionFieldValue('quantity_unit',{}),'-');
+  assert.equal(helpers.revisionFieldValue('quantity_unit',{quantity_unit:'person'}),'คน');
+  const legacy={...item,business:{...item.original_business,quantity_unit:null,expected_quality:null,service_recipients:null}};
+  assert.deepEqual(helpers.revisionDifferences(legacy),[]);
+  assert.deepEqual(helpers.validateRevision([legacy],[task]).errors,[]);
+  for(const change of [{quantity_unit:'year'},{quantity_unit:''},{expected_quality:[]},{service_recipients:{}}])
+    assert.ok(helpers.validateRevision([{...legacy,business:{...legacy.business,...change}}],[task]).errors.length>0);
+});
 
 test('employee selection checkboxes are visible and new task creation uses revision RPCs only',async()=>{
   const task={id:'as',name:'Original AS',weight:100,task_source:'as_original'};

@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { PeriodTypeFilter } from '../../../components/PeriodType';
+import { periodLabel, periodsOfType, type PeriodType } from '../../../utils/periodType';
 import { useRouter } from 'next/navigation';
 import type {
   AssessmentPeriod,
@@ -29,6 +31,7 @@ export default function ManagerEvaluationsWorkspacePage() {
   const router = useRouter();
   const [profile, setProfile] = useState<Profile | null>(null);
   const [periods, setPeriods] = useState<AssessmentPeriod[]>([]);
+  const [periodType, setPeriodType] = useState<PeriodType>('production');
   const [snapshots, setSnapshots] = useState<AssessmentTaskSnapshot[]>([]);
   const [submissions, setSubmissions] = useState<ManagerEvaluationSubmission[]>([]);
   const [assignments, setAssignments] = useState<ManagerEvaluationAssignment[]>(
@@ -116,7 +119,7 @@ export default function ManagerEvaluationsWorkspacePage() {
       const isAdmin = profile?.role === 'admin';
       const currentEvaluatorId = profile?.id;
 
-      return periods
+      return periodsOfType(periods, periodType)
         .filter((period) => {
           const relevantStatus = [
             'self_closed',
@@ -170,7 +173,7 @@ export default function ManagerEvaluationsWorkspacePage() {
           };
         });
     },
-    [assignments, periods, profile, snapshots, submissions],
+    [assignments, periods, profile, snapshots, submissions, periodType],
   );
 
   if (loading) {
@@ -215,7 +218,7 @@ export default function ManagerEvaluationsWorkspacePage() {
           <Link href="/" className="btn btn-secondary">
             Tasks
           </Link>
-        </header>
+        </header><PeriodTypeFilter value={periodType} onChange={setPeriodType}/>
 
         {errorMessage && (
           <div className="login-error" style={{ marginBottom: 12 }}>
@@ -240,7 +243,7 @@ export default function ManagerEvaluationsWorkspacePage() {
               {rows.map((row) => (
                 <tr key={row.period.id} style={{ borderTop: '1px solid #e2e8f0' }}>
                   <td style={{ padding: 8 }}>
-                    <div style={{ fontWeight: 600 }}>{row.period.title}</div>
+                    <div style={{ fontWeight: 600 }}>{periodLabel(row.period)}</div>
                     <div style={{ color: '#64748b', fontSize: 12 }}>
                       {row.period.year ?? '-'} · {row.period.cycle_name || '-'}
                     </div>

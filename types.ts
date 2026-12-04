@@ -33,6 +33,7 @@ export type TaskFrequencyUnit =
   | 'academic_year'
   | 'semester';
 export type TaskSource = 'as_original' | 'user_added' | 'admin_added';
+export type TaskQuantityUnit = 'document' | 'occurrence' | 'person';
 
 export interface Task {
   id: string;
@@ -64,6 +65,9 @@ export interface Task {
   output?: string | null;
   frequency_count?: number | null;
   frequency_unit?: TaskFrequencyUnit| null;
+  quantity_unit?: TaskQuantityUnit | null;
+  expected_quality?: string | null;
+  service_recipients?: string | null;
   time_per_occurrence_minutes?: number | null;
   task_source?: TaskSource | null;
   counts_toward_assessment?: boolean | null;
@@ -94,6 +98,7 @@ export type AssessmentPeriodStatus =
   | 'completed';
 
 export interface AssessmentPeriod {
+  period_type?: import('./utils/periodType').PeriodType;
   id: string;
   title: string;
   year: number | null;

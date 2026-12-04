@@ -139,6 +139,7 @@ export default function AdminPeerFeedbackAssignmentsPage() {
           supabase
             .from('assessment_periods')
             .select('*')
+            .eq('period_type', 'production')
             .order('self_start_at', { ascending: false }),
         ]);
 

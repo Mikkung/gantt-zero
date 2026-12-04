@@ -1,4 +1,5 @@
 'use client';
+import { TestRoundNotice } from '../../../../../components/PeriodType';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ChangeEvent } from 'react';
@@ -312,7 +313,7 @@ export default function PeerReviewImportPage() {
           <Link href="/admin/assessment-periods" className="btn btn-secondary">
             Back to periods
           </Link>
-        </header>
+        </header><TestRoundNotice period={period}/>
 
         {errorMessage && (
           <div className="login-error" style={{ marginBottom: 12 }}>

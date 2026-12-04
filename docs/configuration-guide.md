@@ -28,6 +28,16 @@ Never prefix these with `NEXT_PUBLIC_`.
 
 `MAINTENANCE_MODE=false` keeps the app available. Do not change it unexpectedly. If enabling maintenance mode, verify `/maintenance` loads and static assets are excluded from redirects.
 
+2026-12-03: Corrected the reversed condition in `proxy.ts`. Only the exact value
+`true` enables maintenance redirects; `false` or an unset value keeps normal
+routes available. The environment file was not changed by this fix. Regression
+coverage is in `tests/maintenance-proxy.test.cjs`.
+
+If the browser is already at `/maintenance`, navigate back to `/`; that page
+remains directly accessible even with maintenance disabled. Restart `npm run dev`
+after changing environment variables. For `npm run start`, rebuild first with
+`npm run build`, then restart the production server.
+
 ## Supabase Configuration
 
 Use the Supabase dashboard:

@@ -11,7 +11,7 @@ const EXCLUDED_PATH_PREFIXES = [
 ];
 
 function isMaintenanceModeEnabled() {
-  return process.env.MAINTENANCE_MODE === 'false';
+  return process.env.MAINTENANCE_MODE === 'true';
 }
 
 function shouldBypassMaintenance(pathname: string) {

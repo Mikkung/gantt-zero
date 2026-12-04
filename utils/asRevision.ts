@@ -2,8 +2,9 @@ import type { Profile, Task } from '../types';
 import { supabase } from './supabase';
 import { calculateEffectiveTaskWeight, calculateEffectiveWeightTotal, getEffectiveEvaluableTasks, getPositiveWeight, getTopLevelTasks, validateParentChildWeights } from './taskProgress';
 export type RevisionAction = 'original' | 'keep' | 'promote' | 'exclude';
-export type RevisionBusiness = Pick<Task, 'name' | 'description' | 'work_type' | 'output' | 'frequency_count' | 'frequency_unit' | 'time_per_occurrence_minutes' | 'weight' | 'start_date' | 'end_date' | 'priority' | 'is_recurring' | 'recurring_type' | 'recurring_interval' | 'recurring_unit' | 'dependencies'>;
+export type RevisionBusiness = Pick<Task, 'name' | 'description' | 'work_type' | 'output' | 'frequency_count' | 'frequency_unit' | 'quantity_unit' | 'expected_quality' | 'service_recipients' | 'time_per_occurrence_minutes' | 'weight' | 'start_date' | 'end_date' | 'priority' | 'is_recurring' | 'recurring_type' | 'recurring_interval' | 'recurring_unit' | 'dependencies'>;
 export interface RevisionPeriod {
+    period_type?: import('./periodType').PeriodType;
     id: string;
     title: string;
     year: number;
@@ -17,13 +18,14 @@ export interface RevisionPeriod {
     weight_target: number;
 }
 export interface RevisionRequest {
+    can_edit?: boolean;
     id: string;
     period_id: string;
     employee_profile_id: string;
     employee_id: string;
     team_id: string | null;
     baseline: Task[];
-    status: 'draft' | 'submitted' | 'returned' | 'approved' | 'published' | 'cancelled';
+    status: 'draft' | 'submitted' | 'returned' | 'approved' | 'published' | 'published_test' | 'cancelled';
     draft_revision: number;
     current_version: number;
     edit_until: string | null;
@@ -77,18 +79,58 @@ export interface RevisionWorkspace {
     can_edit: boolean;
     can_review: boolean;
     publication: {
+        published_tasks?: Task[];
         effective_version: string;
         published_at: string;
     } | null;
     available_user_added_tasks?: (RevisionBusiness & { id: string; parent_id: string })[];
 }
+export type RevisionEmployeePeriod = Pick<RevisionPeriod, 'id' | 'title' | 'year' | 'cycle' | 'period_type' | 'status' | 'starts_at' | 'ends_at'> & {
+    initialized: boolean;
+};
+export interface RevisionEmployeeInboxMetadata {
+    has_periods: boolean;
+    periods: RevisionEmployeePeriod[];
+    request_editability: Record<string, boolean>;
+    own_request_count: number;
+    server_now: string;
+}
+export function revisionEditingAvailability(request: RevisionRequest, period: Pick<RevisionPeriod, 'status' | 'starts_at' | 'ends_at'> | undefined, now = new Date()) {
+    if (request.status !== 'draft' && request.status !== 'returned')
+        return { editable: false, label: 'Read only - ' + request.status.replaceAll('_', ' ') };
+    const extended = !!request.edit_until && Date.parse(request.edit_until) > now.getTime();
+    if (!period) return { editable: false, label: 'Read only - period information unavailable' };
+    if (period.status !== 'open' && !extended) return { editable: false, label: 'Read only - editing closed' };
+    if (!extended && now.getTime() < Date.parse(period.starts_at)) return { editable: false, label: 'Read only - editing window has not started' };
+    if (!extended && now.getTime() > Date.parse(period.ends_at)) return { editable: false, label: 'Read only - editing window ended' };
+    if (request.can_edit === true)
+        return { editable: true, label: extended ? 'Editable - admin extension' : 'Editable' };
+    return { editable: false, label: 'Read only - editing permission unavailable; refresh or contact Admin' };
+}
+export function revisionPeriodWithoutRequestMessage(period: RevisionEmployeePeriod) {
+    if (period.status === 'draft' && !period.initialized) return 'รอบนี้ยังไม่ได้เปิดใช้งาน จึงยังไม่มีร่าง AS Revision';
+    if (period.status === 'closed') return 'รอบนี้ปิดแล้ว และยังไม่มีร่าง AS Revision สำหรับคุณ';
+    return 'เปิดรอบแล้ว แต่ยังไม่มี request สำหรับคุณ กรุณาให้ Admin ตรวจสอบสถานะบัญชีและงาน AS Original ณ ตอนเปิดรอบ';
+}
+export const REVISION_QUANTITY_UNITS = [
+    ['document', 'ฉบับ'], ['occurrence', 'ครั้ง'], ['person', 'คน'],
+] as const;
 export const REVISION_FIELDS = [
     ['name', 'Job name'], ['description', 'Description'], ['work_type', 'Work type'], ['output', 'Output / deliverable'],
     ['frequency_count', 'Frequency count'], ['frequency_unit', 'Frequency unit'], ['time_per_occurrence_minutes', 'Time per occurrence (minutes)'],
+    ['quantity_unit', 'หน่วยของปริมาณงาน'], ['expected_quality', 'คุณภาพที่คาดหวัง (Expected Quality)'],
+    ['service_recipients', 'บุคคล/หน่วยงานที่รับบริการ (Service Recipients)'],
     ['weight', 'Official weight'], ['start_date', 'Start date'], ['end_date', 'End date'], ['priority', 'Priority'],
     ['is_recurring', 'Recurring'], ['recurring_type', 'Recurring type'], ['recurring_interval', 'Recurring interval'],
     ['recurring_unit', 'Recurring unit'], ['dependencies', 'Dependencies'],
 ] as const;
+export function revisionFieldValue(key: keyof RevisionBusiness, business: Partial<RevisionBusiness>) {
+    const value = business[key];
+    if (value == null || value === '') return '-';
+    return key === 'quantity_unit'
+        ? REVISION_QUANTITY_UNITS.find(([unit]) => unit === value)?.[1] ?? String(value)
+        : String(value);
+}
 export function revisionError(error: unknown) {
     const value = error as {
         code?: string;
@@ -104,10 +146,12 @@ export async function revisionRpc<T>(name: string, args: Record<string, unknown>
         throw error;
     return data as T;
 }
-export async function revisionRows<T>(table: string): Promise<T[]> {
+export async function revisionRows<T>(table: string, filters: Record<string, string> = {}): Promise<T[]> {
     const rows: T[] = [];
     for (let offset = 0;; offset += 500) {
-        const { data, error } = await supabase.from(table).select('*').order('id').range(offset, offset + 499);
+        let query = supabase.from(table).select('*').order('id');
+        for (const [key, value] of Object.entries(filters)) query = query.eq(key, value);
+        const { data, error } = await query.range(offset, offset + 499);
         if (error)
             throw error;
         rows.push(...(data ?? []) as T[]);
@@ -215,6 +259,12 @@ export function validateRevision(items: RevisionItem[], baseline: Task[], target
             errors.push(`${item.business.name}: invalid work type.`);
         if (item.business.frequency_unit && !['month', 'year', 'academic_year', 'semester'].includes(item.business.frequency_unit))
             errors.push(`${item.business.name}: invalid frequency unit.`);
+        if (item.business.quantity_unit != null && !REVISION_QUANTITY_UNITS.some(([unit]) => unit === item.business.quantity_unit))
+            errors.push(`${item.business.name}: invalid quantity unit.`);
+        for (const field of ['expected_quality', 'service_recipients'] as const) {
+            if (item.business[field] != null && typeof item.business[field] !== 'string')
+                errors.push(`${item.business.name}: invalid ${field}.`);
+        }
     }
     const tasks = revisionTasks(items, baseline);
     const total = errors.length ? null : calculateEffectiveWeightTotal(tasks);

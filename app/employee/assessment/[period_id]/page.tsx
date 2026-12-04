@@ -1,4 +1,5 @@
 'use client';
+import { TestRoundNotice } from '../../../../components/PeriodType';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
@@ -300,7 +301,9 @@ export default function EmployeeAssessmentDetailPage() {
             currentEmployeeId,
             missingSnapshotTasks,
           );
-          const { error: insertSnapshotError } = await supabase
+          const { error: insertSnapshotError } = (periodResult.data as AssessmentPeriod).period_type === 'test'
+            ? await supabase.rpc('prepare_test_assessment', { target_period_id: periodId })
+            : await supabase
             .from('assessment_task_snapshots')
             .upsert(snapshotRows, {
               onConflict: 'period_id,employee_id,task_id',
@@ -526,7 +529,7 @@ export default function EmployeeAssessmentDetailPage() {
               Tasks
             </Link>
           </div>
-        </header>
+        </header><TestRoundNotice period={period}/>
 
         {errorMessage && (
           <div

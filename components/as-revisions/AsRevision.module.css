@@ -1,4 +1,4 @@
-.page { max-width: 1400px; margin: 0 auto; padding: 24px; color: #17212d; }
+.page { max-width: 1400px; margin: 0 auto; padding: 24px; color: #17212d; --revision-accent: #8b2332; }
 .header { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; padding-bottom: 18px; border-bottom: 1px solid #dce1e7; }
 .header h1 { font-size: 24px; margin: 0; }
 .header p { margin: 6px 0 0; color: #5b6572; }
@@ -66,4 +66,56 @@
 .newTaskForm h3 { font-size: 16px; margin: 0 0 12px; overflow-wrap: anywhere; }
 .history { margin: 0; padding-left: 20px; font-size: 13px; }
 .history li { padding: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.selectedPeriod { border-top: 3px solid var(--revision-accent); margin-top: 18px; }
+.sectionHeading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+.sectionHeading h2, .sectionHeading h3 { margin: 0 0 6px; }
+.periodListToolbar { display: flex; align-items: end; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+.periodListToolbar label { min-width: 200px; }
+.periodListToolbar h2 { margin: 0; }
+.selectedRow { background: #edf7f4; box-shadow: inset 3px 0 #2a7565; }
+.periodCounts { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 16px 0; }
+.periodCounts dt { color: #657282; font-size: 12px; }
+.periodCounts dd { margin: 4px 0 0; font-size: 18px; font-weight: 600; }
+.reviewFilters { grid-template-columns: repeat(6,minmax(0,1fr)); align-items: start; gap: 14px 18px; }
+.reviewFilters > label { grid-column: span 2; margin: 0; min-width: 0; line-height: 20px; }
+.reviewFilters > label:nth-child(n+4) { grid-column: span 3; }
+.fields input:not([type='checkbox']):not([type='radio']), .fields select, .field select { min-height: 40px; }
+.field select { width: 100%; min-width: 0; border: 1px solid #bfc8d2; border-radius: 4px; padding: 8px; font: inherit; color: inherit; background: #fff; }
+.workspaceToolbar { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 16px; padding: 14px 0; }
+.workspacePrimary, .workspaceSecondary { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.versionField { display: flex; gap: 5px; flex-direction: column; font-size: 12px; min-width: 180px; }
+.versionField select { min-height: 36px; border: 1px solid #bfc8d2; border-radius: 4px; padding: 6px; max-width: 100%; }
+.workflowState { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+.unsaved { color: #8f4f00; font-weight: 600; }
+.actionHint { font-size: 13px; color: #714900; margin: 0 0 12px; }
+.submitConfirmation { padding: 12px 0; border-top: 1px solid #dce1e7; }
+.submitConfirmation label { display: flex; align-items: baseline; gap: 8px; }
+.returnSummary { border-left: 4px solid #b62f3e; padding: 14px 18px; margin: 18px 0; background: #fff1f0; }
+.returnSummary h2 { font-size: 19px; margin: 0 0 8px; color: #8b2332; }
+.returnSummary p { margin: 6px 0; }
+.returnedLinks { display: flex; gap: 8px 24px; flex-wrap: wrap; padding-left: 18px; margin: 12px 0 0; }
+.returnedLinks a { color: #8b2332; text-decoration: underline; text-underline-offset: 3px; }
+.taskFeedback { margin: 10px 0 14px; border-left: 3px solid #bd4250; padding: 6px 12px; background: #fff2f1; }
+.overallComment { margin: 14px 0; border-left: 3px solid #507d82; padding: 10px 14px; background: #edf6f7; }
+.feedbackText { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; margin: 8px 0; }
+.feedbackMeta { font-size: 12px; color: #657282; overflow-wrap: anywhere; line-height: 1.6; }
+.returnedJob { border-left: 3px solid #b62f3e; padding-left: 14px; }
+.returnedJob.excluded { opacity: 1; }
+.job { scroll-margin-top: 20px; min-width: 0; }
+.job:focus { outline: 2px solid #357e70; outline-offset: 3px; }
+.jobHeading { align-items: flex-start; gap: 14px; }
+.jobHeading h3 { margin-bottom: 8px; line-height: 1.5; }
+.jobHeading > div:first-child { min-width: 0; }
+.jobHeading .badge { align-self: center; }
+.jobDetails > summary { min-height: 36px; }
+.fields textarea { min-height: 90px; resize: vertical; }
+.timeline { list-style: none; padding: 0; margin: 18px 0 0 8px; border-left: 2px solid #d4dde3; }
+.timeline > li { position: relative; padding: 0 0 24px 24px; overflow-wrap: anywhere; }
+.timeline > li::before { content: ''; position: absolute; width: 8px; height: 8px; border-radius: 50%; background: #7d929b; left: -5px; top: 5px; }
+.timelineHeading { display: flex; align-items: baseline; gap: 10px 20px; flex-wrap: wrap; margin-bottom: 4px; }
+.timelineHeading time { color: #657282; font-size: 12px; }
+.page button:focus-visible, .page a:focus-visible, .page input:focus-visible, .page select:focus-visible, .page textarea:focus-visible, .page summary:focus-visible { outline: 2px solid #357e70; outline-offset: 2px; }
+.page button:disabled { cursor: not-allowed; opacity: .6; }
+@media (max-width: 1050px) { .reviewFilters { grid-template-columns: repeat(2,minmax(0,1fr)); } .reviewFilters > label, .reviewFilters > label:nth-child(n+4) { grid-column: auto; } }
 @media (max-width: 760px) { .page { padding: 14px; } .fields { grid-template-columns: minmax(0,1fr); } .comparison { grid-template-columns: minmax(0,1fr); } .children { margin-left: 0; padding-left: 10px; } .jobHeading .actions { width: 100%; } }
+@media (max-width: 600px) { .workspaceToolbar { flex-direction: column; } .workspaceSecondary { width: 100%; } .versionField { flex: 1; min-width: 0; } .periodListToolbar { align-items: stretch; } .periodListToolbar label { width: 100%; } .returnedLinks { display: block; } .returnedLinks li { margin: 8px 0; } }

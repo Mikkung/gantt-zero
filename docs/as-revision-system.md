@@ -1,5 +1,22 @@
 # AS Revision And Approval
 
+Frontend UX refinements (2026-12-04): see [AS Revision UX](as-revision-ux.md) for
+selected periods, responsive filters, version-scoped return feedback, timeline,
+verification and UAT. No additional migration or permission change is required.
+
+Employee inbox update (2026-12-04): see
+[Employee AS Revision Visibility](as-revision-employee-visibility.md) for automatic
+own Test/Production visibility, readonly status, diagnostics and its metadata RPC.
+
+Safe Test Rounds (2026-12-01): see [Safe Test Rounds](safe-test-rounds.md).
+The production publication/retention rules below still apply to production;
+explicit test periods use simulated publication and confirmed test-only cleanup,
+including after completion. Their immutable period type cannot become production.
+
+Latest business-field update (2026-11-10): see
+[AS Revision Business Fields](as-revision-business-fields.md) for the quantity-unit,
+expected-quality and service-recipient fields, compatibility and manual migration.
+
 Implementation started 2026-10-22. This document records the compatibility decisions
 before implementing publication. Production SQL, deployments and git pushes are manual.
 

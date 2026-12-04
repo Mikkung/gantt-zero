@@ -1,4 +1,5 @@
 'use client';
+import { TestRoundNotice } from '../../../../../components/PeriodType';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
@@ -407,7 +408,7 @@ export default function ManagerAssignmentsPage() {
               Back to periods
             </Link>
           </div>
-        </header>
+        </header><TestRoundNotice period={period}/>
 
         {errorMessage && (
           <div className="login-error" style={{ marginBottom: 12 }}>
