@@ -25,3 +25,5 @@ logs/
 
 # Vercel / deployment
 .vercel/
+
+/artifacts/

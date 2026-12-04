@@ -3,6 +3,10 @@
 Added 2026-10-07. Management reviews current employee task progress independently
 of assessment scoring. This document records the implementation and setup steps.
 
+Employee feedback added 2026-12-04: see
+[Employee Monthly Feedback](monthly-review-employee-feedback.md) for the new
+read-only page/RPC, additive migration, release semantics and UAT instructions.
+
 ## Manual Database Setup
 
 Apply `supabase/migrations/20261007000000_add_monthly_progress_reviews.sql` once
@@ -30,7 +34,9 @@ Manager routes mirror the admin routes under `/manager/monthly-reviews`.
 Managers cannot create/close periods. They can read and review only role `user`
 employees in their own non-null team, matching existing profiles/tasks permissions.
 Managers without a team see no employees. This module does not use assessment
-manager assignments. Employee/user accounts cannot access monthly review data.
+manager assignments. Employee/user accounts cannot access management routes or
+monthly tables directly. They can read only their own Reviewed feedback through
+the new employee RPC/page after its separate migration is applied.
 
 ## Data And Permissions
 
@@ -58,7 +64,8 @@ manager assignments. Employee/user accounts cannot access monthly review data.
   all employees; filters work; comment and Reviewed status persist after refresh.
 - Manager: own-team employees only; changing URL to another team is denied;
   calling the save RPC for another team is denied; no create/close controls.
-- User/anonymous: no navigation link and no monthly table or RPC access.
+- User: only My Monthly Feedback navigation; own Reviewed feedback through the
+  employee RPC only, no monthly table or management-write access. Anonymous: denied.
 - Save comment after Mark as reviewed preserves Reviewed. Blank comments are allowed.
 - Close a period: saves are rejected by the database. Reopen: saves work again.
 - Verify current tasks, hierarchy, progress summary and optional updated timestamp.

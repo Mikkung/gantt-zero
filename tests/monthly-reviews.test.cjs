@@ -173,5 +173,87 @@ test('migration enforces monthly review persistence and role boundaries', { skip
       assert.equal(task.progress, 42);
       assert.equal(Number(task.weight), 10);
     });
+    await t.test('employee feedback migration is additive and releases historical reviewed feedback only', async () => {
+      const policies = (await db.query("SELECT * FROM pg_policies WHERE tablename IN ('monthly_review_periods','monthly_progress_reviews') ORDER BY tablename,policyname")).rows;
+      const writer = (await db.query("SELECT pg_get_functiondef('public.save_monthly_progress_review(uuid,text,text,boolean)'::regprocedure) AS definition")).rows;
+      await db.exec(fs.readFileSync('supabase/migrations/20261204010000_employee_monthly_review_feedback.sql', 'utf8'));
+      assert.deepEqual((await db.query("SELECT * FROM pg_policies WHERE tablename IN ('monthly_review_periods','monthly_progress_reviews') ORDER BY tablename,policyname")).rows, policies);
+      assert.deepEqual((await db.query("SELECT pg_get_functiondef('public.save_monthly_progress_review(uuid,text,text,boolean)'::regprocedure) AS definition")).rows, writer);
+      const fn = (await db.query("SELECT prosecdef,provolatile,proconfig,pronargs FROM pg_proc WHERE oid='public.get_my_monthly_review_feedback()'::regprocedure")).rows[0];
+      assert.equal(fn.prosecdef, true); assert.equal(fn.provolatile, 's'); assert.equal(fn.pronargs, 0);
+      assert.ok(fn.proconfig.some(value => value === 'search_path=""'));
+      // Simulate self-only profile RLS: the RPC may reveal just the associated reviewer's name.
+      await db.exec('ALTER TABLE profiles ENABLE ROW LEVEL SECURITY; GRANT SELECT ON profiles TO authenticated; CREATE POLICY profile_self ON profiles FOR SELECT TO authenticated USING (id=auth.uid())');
+      await login(ids.employee);
+      const historical = (await db.query('SELECT * FROM public.get_my_monthly_review_feedback()')).rows;
+      assert.equal(historical.length, 1); assert.equal(historical[0].period_name, 'October');
+      assert.equal(historical[0].review_comment, 'After reopening'); assert.equal(historical[0].reviewer_name, 'Admin');
+      assert.deepEqual((await db.query('SELECT display_name FROM profiles')).rows, [{ display_name: 'Employee A' }]);
+      assert.equal((await db.query('SELECT * FROM monthly_progress_reviews')).rows.length, 0);
+      assert.equal((await db.query('SELECT * FROM monthly_review_periods')).rows.length, 0);
+    });
+    await t.test('admin and manager drafts stay private; Reviewed releases only the authenticated employee comment', async () => {
+      await login(ids.admin);
+      periodId = (await db.query("INSERT INTO monthly_review_periods(name,year,month) VALUES('January',2027,1) RETURNING id")).rows[0].id;
+      await save('Employee A', false, 'Private admin draft'); await save('Employee B', false, 'Private other employee draft');
+      await login(ids.employee);
+      assert.equal((await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows.length, 1);
+      await login(ids.manager); await save('Employee A', false, 'Private manager draft');
+      await login(ids.employee);
+      assert.equal((await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows.some(row => row.period_id === periodId), false);
+      await login(ids.manager); await save('Employee A', true, 'Manager reviewed A');
+      await login(ids.admin); await save('Employee B', true, 'Admin reviewed B');
+      await login(ids.employee);
+      const a = (await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows;
+      assert.equal(a.length, 2); assert.equal(a[0].review_comment, 'Manager reviewed A'); assert.equal(a[0].reviewer_name, 'Manager A');
+      assert.ok(a.every(row => row.review_comment !== 'Admin reviewed B'));
+      await assert.rejects(db.query('SELECT * FROM get_my_monthly_review_feedback($1)', ['Employee B']), /does not exist/);
+      await login(ids.outsider);
+      const b = (await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows;
+      assert.equal(b[0].review_comment, 'Admin reviewed B'); assert.equal(b[0].reviewer_name, 'Admin');
+      assert.ok(b.every(row => row.review_comment !== 'Manager reviewed A'));
+    });
+    await t.test('closed and blank reviewed feedback stays visible in descending month order without resubmission', async () => {
+      await login(ids.admin);
+      const january = periodId;
+      periodId = (await db.query("INSERT INTO monthly_review_periods(name,year,month) VALUES('December',2026,12) RETURNING id")).rows[0].id;
+      await save('Employee A', true, '   ');
+      await db.query("UPDATE monthly_review_periods SET status='closed'");
+      await login(ids.employee);
+      const rows = (await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows;
+      assert.deepEqual(rows.map(row => [row.year,row.month]), [[2027,1],[2026,12],[2026,10]]);
+      assert.equal(rows[1].review_comment, null); assert.ok(rows.every(row => row.reviewed_at));
+      await login(ids.manager);
+      await assert.rejects(save('Employee A', true), /period is closed/i);
+      await assert.rejects(save('Employee B', true), /not available/i);
+      assert.ok((await db.query('SELECT * FROM monthly_progress_reviews')).rows.every(row => row.employee_id === 'Employee A'));
+      await login(ids.admin);
+      assert.equal((await db.query('SELECT * FROM monthly_progress_reviews')).rows.length, 5);
+      await db.exec('RESET ROLE');
+      await db.query('UPDATE monthly_progress_reviews SET reviewer_id=NULL WHERE period_id=$1 AND employee_id=$2', [periodId,'Employee A']);
+      await login(ids.employee);
+      assert.equal((await db.query('SELECT * FROM get_my_monthly_review_feedback()')).rows.find(row=>row.period_id===periodId).reviewer_name, null);
+      periodId = january;
+    });
+    await t.test('employee feedback RPC denies anonymous, missing profile and non-user roles; employee writes remain denied', async () => {
+      for (const id of [ids.admin, ids.manager, ids.invalidRole, '10000000-0000-0000-0000-000000000099']) {
+        await login(id); await assert.rejects(db.query('SELECT * FROM get_my_monthly_review_feedback()'), /Employee profile required/);
+      }
+      await login(null);
+      await assert.rejects(db.query('SELECT * FROM get_my_monthly_review_feedback()'), /Authentication required/);
+      await login(ids.employee, 'anon');
+      await assert.rejects(db.query('SELECT * FROM get_my_monthly_review_feedback()'), /permission denied/);
+      await login(ids.employee);
+      await assert.rejects(save('Employee A', true, 'Cannot write'), /Only admins and managers/);
+      await assert.rejects(db.query("UPDATE monthly_progress_reviews SET review_comment='Cannot write'"), /permission denied/);
+      await assert.rejects(db.query("INSERT INTO monthly_progress_reviews(period_id,employee_id) VALUES($1,'Employee A')", [periodId]), /permission denied/);
+      await assert.rejects(db.query('DELETE FROM monthly_progress_reviews'), /permission denied/);
+      // An attacker-created unqualified relation must not shadow the real public tables.
+      await db.exec("CREATE TEMP TABLE monthly_progress_reviews(review_comment text); INSERT INTO pg_temp.monthly_progress_reviews VALUES('Spoofed')");
+      assert.equal((await db.query('SELECT * FROM public.get_my_monthly_review_feedback()')).rows.some(row=>row.review_comment==='Spoofed'), false);
+      await db.exec('RESET ROLE');
+      const task = (await db.query('SELECT * FROM tasks')).rows[0];
+      assert.equal(task.progress, 42); assert.equal(Number(task.weight), 10);
+    });
   } finally { await db.close(); }
 });

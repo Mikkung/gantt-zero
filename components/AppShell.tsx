@@ -305,6 +305,17 @@ export function AppShell({
           </div>
         </div>
 
+        {currentProfile?.role === 'user' && (
+          <div>
+            <div className="app-sidebar-section-title">MY FEEDBACK</div>
+            <nav className="app-sidebar-nav">
+              <Link href="/employee/monthly-reviews" style={{ display: 'flex', padding: '8px 10px', fontSize: 13, color: '#475569', textDecoration: 'none' }}>
+                My Monthly Feedback
+              </Link>
+            </nav>
+          </div>
+        )}
+
         {(currentProfile?.role === 'admin' || currentProfile?.role === 'manager') && (
           <div>
             <div className="app-sidebar-section-title">MANAGEMENT</div>
