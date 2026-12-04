@@ -1,6 +1,7 @@
 import type { AssessmentPeriod, Profile, Task } from '../types';
 import { calculateTaskProgressMetrics } from './taskProgress';
 import { countsTowardAssessment } from './taskSource';
+import { periodsOfType } from './periodType';
 
 export function getEmployeeId(profile: Profile | null | undefined) {
   return profile?.display_name || profile?.email || profile?.id || '';
@@ -24,7 +25,7 @@ export function isSelfEvaluationOpen(
 }
 
 export function getCurrentAssessmentPeriod(periods: AssessmentPeriod[]) {
-  const sorted = [...periods].sort((a, b) => {
+  const sorted = periodsOfType(periods).sort((a, b) => {
     const aStart = a.self_start_at ? new Date(a.self_start_at).getTime() : 0;
     const bStart = b.self_start_at ? new Date(b.self_start_at).getTime() : 0;
     return bStart - aStart;

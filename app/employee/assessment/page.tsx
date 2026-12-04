@@ -2,6 +2,8 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { TestRoundNotice } from '../../../components/PeriodType';
+import { periodsOfType, periodLabel } from '../../../utils/periodType';
 import { useRouter } from 'next/navigation';
 import { getCurrentAssessmentPeriod, getEmployeeId } from '../../../utils/assessment';
 import { supabase } from '../../../utils/supabase';
@@ -19,6 +21,7 @@ export default function EmployeeAssessmentPage() {
   const router = useRouter();
   const [profile, setProfile] = useState<Profile | null>(null);
   const [period, setPeriod] = useState<AssessmentPeriod | null>(null);
+  const [testPeriods, setTestPeriods] = useState<AssessmentPeriod[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -52,7 +55,6 @@ export default function EmployeeAssessmentPage() {
       const { data: periodRows, error: periodsError } = await supabase
         .from('assessment_periods')
         .select('*')
-        .eq('status', 'self_open')
         .order('self_start_at', { ascending: false });
 
       if (periodsError) {
@@ -62,6 +64,7 @@ export default function EmployeeAssessmentPage() {
       }
 
       setPeriod(getCurrentAssessmentPeriod((periodRows ?? []) as AssessmentPeriod[]));
+      setTestPeriods(periodsOfType((periodRows ?? []) as AssessmentPeriod[], "test"));
       setLoading(false);
     };
 
@@ -134,6 +137,7 @@ export default function EmployeeAssessmentPage() {
           </div>
         )}
 
+        <details style={{ marginTop: 20 }}><summary>Test Rounds</summary>{testPeriods.length === 0 && <p>No test rounds available.</p>}{testPeriods.map(test => <section key={test.id}><h2>{periodLabel(test)}</h2><TestRoundNotice period={test}/><p>{test.status} / {formatDateTime(test.self_start_at)} - {formatDateTime(test.self_end_at)}</p><Link className="btn btn-secondary" href={"/employee/assessment/" + test.id}>Open Test Round</Link></section>)}</details>
         <div style={{ marginTop: 16 }}>
           <Link href="/" className="btn btn-secondary">
             Back to tasks

@@ -1324,3 +1324,14 @@ body.app-body {
     grid-template-columns: 1fr;
   }
 }
+.period-type-selector { border: 1px solid #cbd5e1; border-radius: 4px; padding: 10px; margin: 12px 0; }
+.period-type-selector label { display: inline-flex; align-items: center; gap: 6px; margin-right: 16px; }
+.period-type-selector input { width: auto; }
+.period-type-filter { display: inline-flex; align-items: center; gap: 8px; margin: 12px 0; }
+.period-type-filter select { padding: 6px; }
+.test-round-notice { padding: 10px 12px; border-left: 3px solid #a16c00; background: #fff4d6; color: #684800; margin: 12px 0; }
+.test-round-notice strong { display: inline-block; margin-right: 8px; }
+.test-round-cleanup { margin-top: 20px; border-top: 1px solid #dcadad; padding-top: 12px; }
+.test-round-cleanup dl { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+.test-round-cleanup dd { margin: 0; font-weight: 600; }
+.test-round-cleanup input { max-width: 600px; margin: 8px 0; }

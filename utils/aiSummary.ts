@@ -129,6 +129,7 @@ export function buildAiSummaryPrompt(args: BuildAiSummaryPromptArgs) {
       : 'employee workload';
 
   return [
+    ...(args.period.period_type === 'test' ? ['TEST ROUND: practice only. This is not an official evaluation or official AI summary.'] : []),
     'กรุณาสรุปความคืบหน้าภาระงานของพนักงานจากข้อมูลที่ให้เท่านั้น',
     '',
     `Assessment period: ${args.period.title}`,

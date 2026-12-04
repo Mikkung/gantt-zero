@@ -186,6 +186,7 @@ export default function AttendanceImportPage() {
       supabase
         .from('assessment_periods')
         .select('*')
+        .eq('period_type', 'production')
         .order('created_at', { ascending: false }),
       supabase.from('profiles').select('*').order('display_name', { ascending: true }),
       supabase

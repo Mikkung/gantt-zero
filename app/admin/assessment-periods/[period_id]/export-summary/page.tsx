@@ -1,4 +1,6 @@
 'use client';
+import { assessmentExportMetadata, assessmentExportFilename } from '../../../../../utils/periodType';
+import { TestRoundNotice } from '../../../../../components/PeriodType';
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
@@ -648,7 +650,7 @@ export default function AssessmentExportSummaryPage() {
     if (!period) return;
     const csvRows = filteredRows.map((row) => ({
       period_id: period.id,
-      period_title: period.title,
+      ...assessmentExportMetadata(period),
       //employee_id: row.employeeId,
       employee_name: row.employeeName,
       assigned_managers: row.assignedManagers.join('; '),
@@ -675,7 +677,7 @@ export default function AssessmentExportSummaryPage() {
       ai_summary_generated_at: row.aiSummaryGeneratedAt ?? '',
       flags: row.flags.join('; '),
     }));
-    downloadCsv(`assessment_summary_${period.id}.csv`, csvRows);
+    downloadCsv(assessmentExportFilename(period), csvRows);
   };
 
   if (loading) {
@@ -728,7 +730,7 @@ export default function AssessmentExportSummaryPage() {
               Back to periods
             </Link>
           </div>
-        </header>
+        </header><TestRoundNotice period={period}/>
 
         {errorMessage && (
           <div className="login-error" style={{ marginBottom: 12 }}>

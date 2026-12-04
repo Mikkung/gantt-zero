@@ -223,6 +223,7 @@ export async function POST(request: NextRequest) {
     .from('assessment_periods')
     .select('*')
     .eq('status', 'self_open')
+    .eq('period_type', 'production')
     .order('self_start_at', { ascending: false })
     .limit(1);
 

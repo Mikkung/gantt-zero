@@ -2,6 +2,9 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
+import { PeriodTypeSelector, PeriodTypeFilter, TestRoundNotice } from '../../../components/PeriodType';
+import TestRoundCleanup from '../../../components/TestRoundCleanup';
+import { periodLabel, isTestPeriod, periodsOfType, type PeriodType } from '../../../utils/periodType';
 import { useRouter } from 'next/navigation';
 import {
   DEFAULT_SCORE_LEVEL_VALUES,
@@ -20,6 +23,7 @@ const STATUS_OPTIONS: AssessmentPeriodStatus[] = [
 ];
 
 type PeriodFormState = {
+  period_type: PeriodType;
   title: string;
   year: string;
   cycle_name: string;
@@ -34,6 +38,7 @@ type PeriodFormState = {
 };
 
 const emptyForm: PeriodFormState = {
+  period_type: 'production',
   title: '',
   year: String(new Date().getFullYear()),
   cycle_name: '',
@@ -77,6 +82,7 @@ export default function AssessmentPeriodsAdminPage() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [sessionUserId, setSessionUserId] = useState<string | null>(null);
   const [periods, setPeriods] = useState<AssessmentPeriod[]>([]);
+  const [periodType, setPeriodType] = useState<PeriodType>('production');
   const [form, setForm] = useState<PeriodFormState>(emptyForm);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -92,10 +98,10 @@ export default function AssessmentPeriodsAdminPage() {
 
   const sortedPeriods = useMemo(
     () =>
-      [...periods].sort((a, b) =>
+      periodsOfType(periods, periodType).sort((a, b) =>
         (b.created_at ?? '').localeCompare(a.created_at ?? ''),
       ),
-    [periods],
+    [periods, periodType],
   );
 
   const loadPeriods = async () => {
@@ -162,6 +168,7 @@ export default function AssessmentPeriodsAdminPage() {
     const normalizedScores = normalizeScoreLevelValues(period.score_level_values);
     setEditingId(period.id);
     setForm({
+      period_type: period.period_type ?? 'production',
       title: period.title,
       year: period.year ? String(period.year) : '',
       cycle_name: period.cycle_name ?? '',
@@ -240,6 +247,7 @@ export default function AssessmentPeriodsAdminPage() {
     setSaving(true);
 
     const payload = {
+      period_type: form.period_type,
       title: form.title.trim(),
       year: form.year ? Number(form.year) : null,
       cycle_name: form.cycle_name.trim() || null,
@@ -333,7 +341,8 @@ export default function AssessmentPeriodsAdminPage() {
               {editingId ? 'Edit period' : 'Create period'}
             </h2>
 
-            <label className="field-label">Title</label>
+            <PeriodTypeSelector value={form.period_type} disabled={!!editingId} onChange={period_type => setForm(current => ({ ...current, period_type }))}/><TestRoundNotice period={form}/>
+              <label className="field-label">Title</label>
             <input
               className="input"
               value={form.title}
@@ -590,7 +599,7 @@ export default function AssessmentPeriodsAdminPage() {
           </div>
 
           <div className="summary-card" style={{ background: '#ffffff', overflow: 'auto' }}>
-            <h2 style={{ marginTop: 0, fontSize: 18 }}>Periods</h2>
+            <h2 style={{ marginTop: 0, fontSize: 18 }}>Periods</h2><PeriodTypeFilter value={periodType} onChange={setPeriodType}/>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
                 <tr style={{ color: '#64748b', textAlign: 'left' }}>
@@ -604,7 +613,7 @@ export default function AssessmentPeriodsAdminPage() {
                 {sortedPeriods.map((period) => (
                   <tr key={period.id} style={{ borderTop: '1px solid #e2e8f0' }}>
                     <td style={{ padding: 8 }}>
-                      <div style={{ fontWeight: 600 }}>{period.title}</div>
+                      <div style={{ fontWeight: 600 }}>{periodLabel(period)}</div><TestRoundNotice period={period}/>
                       <div style={{ color: '#64748b', fontSize: 12 }}>
                         {period.year ?? '-'} · {period.cycle_name || '-'}
                       </div>
@@ -658,6 +667,7 @@ export default function AssessmentPeriodsAdminPage() {
                       >
                         Edit
                       </button>
+                      {isTestPeriod(period) && <TestRoundCleanup kind="assessment" periodId={period.id} onDeleted={() => { resetForm(); void loadPeriods(); }}/>}
                     </td>
                   </tr>
                 ))}

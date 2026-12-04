@@ -4,9 +4,15 @@ import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import type { Profile, Team } from '../../types';
 import { supabase } from '../../utils/supabase';
-import { canAddRevisionTasks, canDeleteRevisionPeriod, canUseRevisionArea, effectiveRevisionAction, excludedRevisionAncestor, isEligibleRevisionEmployee, requiresRevisionApproval, revisionBranch, revisionError, revisionRows, revisionRpc, REVISION_FIELDS, revisionDifferences, revisionWeightBreakdown, validateRevision, type RevisionBusiness, type RevisionDeletionPreview, type RevisionItem, type RevisionPeriod, type RevisionRequest, type RevisionWorkspace } from '../../utils/asRevision';
+import { canAddRevisionTasks, canDeleteRevisionPeriod, canUseRevisionArea, effectiveRevisionAction, excludedRevisionAncestor, isEligibleRevisionEmployee, requiresRevisionApproval, revisionBranch, revisionError, revisionRows, revisionRpc, REVISION_FIELDS, REVISION_QUANTITY_UNITS, revisionFieldValue, revisionDifferences, revisionWeightBreakdown, validateRevision, type RevisionBusiness, type RevisionDeletionPreview, type RevisionItem, type RevisionPeriod, type RevisionRequest, type RevisionWorkspace } from '../../utils/asRevision';
 import styles from './AsRevision.module.css';
+import { PeriodTypeSelector, PeriodTypeFilter, TestRoundNotice } from '../PeriodType';
+import TestRoundCleanup from '../TestRoundCleanup';
+import { isTestPeriod, periodLabel, periodsOfType, type PeriodType } from '../../utils/periodType';
 import { compareTaskOutline } from '../../utils/evaluationTasks';
+import { currentRevisionFeedback } from '../../utils/asRevisionFeedback';
+import { ReturnedSummary, TaskReturnFeedback, RevisionHistory, revisionTaskAnchor } from './RevisionFeedback';
+import { revisionEditingAvailability, revisionPeriodWithoutRequestMessage, type RevisionEmployeeInboxMetadata, type RevisionEmployeePeriod } from '../../utils/asRevision';
 function orderedItems(items: RevisionItem[]) {
     const rows: {
         item: RevisionItem;
@@ -65,7 +71,7 @@ function useIdentity(area: 'setup' | 'employee' | 'review') {
 export function RevisionBadge({ status }: {
     status: string;
 }) {
-    return <span className={`${styles.badge} ${styles[status] ?? ''}`}>{status.replaceAll('_', ' ')}</span>;
+    return <span className={`${styles.badge} ${styles[status] ?? ''}`}>{status === 'returned' ? 'RETURNED' : status.replaceAll('_', ' ')}</span>;
 }
 function Shell({ title, profile, children }: {
     title: string;
@@ -95,6 +101,7 @@ export function RevisionPeriods() {
         period_id?: string;
     }>();
     const [periods, setPeriods] = useState<RevisionPeriod[]>([]);
+    const [periodType, setPeriodType] = useState<PeriodType | 'all'>('all');
     const [requests, setRequests] = useState<RevisionRequest[]>([]);
     const [people, setPeople] = useState<Profile[]>([]);
     const [teams, setTeams] = useState<Team[]>([]);
@@ -105,7 +112,7 @@ export function RevisionPeriods() {
     const [message, setMessage] = useState('');
     const [deletionPreview, setDeletionPreview] = useState<RevisionDeletionPreview | null>(null);
     const [deletionTitle, setDeletionTitle] = useState('');
-    const [form, setForm] = useState({ title: '', year: new Date().getFullYear(), cycle: 'Annual', starts_at: '', ends_at: '', eligible_team_ids: [] as string[], eligible_profile_ids: [] as string[] });
+    const [form, setForm] = useState({ title: '', year: new Date().getFullYear(), cycle: 'Annual', period_type: 'production' as PeriodType, starts_at: '', ends_at: '', eligible_team_ids: [] as string[], eligible_profile_ids: [] as string[] });
     const selected = periods.find(period => period.id === period_id);
     async function load() { try {
         const [p, r, u, t, i] = await Promise.all([revisionRows<RevisionPeriod>('as_revision_periods'), revisionRows<RevisionRequest>('as_revision_requests'), revisionRows<Profile>('profiles'), revisionRows<Team>('teams'), revisionRows<RevisionItem>('as_revision_items')]);
@@ -121,8 +128,9 @@ export function RevisionPeriods() {
     useEffect(() => { if (identity.allowed)
         void load(); }, [identity.allowed]);
     useEffect(() => { if (selected) {
-        setForm({ ...selected, starts_at: localDate(selected.starts_at), ends_at: localDate(selected.ends_at) });
+        setForm({ ...selected, period_type: selected.period_type ?? 'production', starts_at: localDate(selected.starts_at), ends_at: localDate(selected.ends_at) });
         setShowForm(true);
+        setPeriodType(selected.period_type ?? 'production');
     } }, [selected?.id, selected?.revision]);
     useEffect(() => { setDeletionPreview(null); setDeletionTitle(''); }, [period_id, selected?.revision]);
     async function save(event: React.FormEvent) {
@@ -184,7 +192,7 @@ export function RevisionPeriods() {
         setMessage('AS Revision period deleted.');
         if (period_id === id) {
             setShowForm(false);
-            setForm({ title: '', year: new Date().getFullYear(), cycle: 'Annual', starts_at: '', ends_at: '', eligible_team_ids: [], eligible_profile_ids: [] });
+            setForm({ title: '', year: new Date().getFullYear(), cycle: 'Annual', period_type: 'production' as PeriodType, starts_at: '', ends_at: '', eligible_team_ids: [], eligible_profile_ids: [] });
             router.replace('/admin/as-revisions');
         }
     }
@@ -212,29 +220,48 @@ export function RevisionPeriods() {
     const deleteButton = (period: RevisionPeriod) => <span title={canDeleteRevisionPeriod(period, requests) ? 'Delete empty AS Revision period' : 'For periods with revisions, close editing and use the confirmed cleanup on the period detail page. Published periods cannot be deleted.'}>
         <button type="button" className={`btn btn-secondary ${styles.dangerButton}`} disabled={busy || !canDeleteRevisionPeriod(period, requests)} onClick={() => deletePeriod(period)}>Delete period</button>
     </span>;
-    const captured = !!selected && requests.some(request => request.period_id === selected.id);
+    const selectedRequests = requests.filter(request => request.period_id === selected?.id);
+    const captured = selectedRequests.length > 0;
+    const filteredPeriods = periodType === 'all' ? periods : periodsOfType(periods, periodType);
+    const listedPeriods = selected && !filteredPeriods.some(period => period.id === selected.id) ? [selected, ...filteredPeriods] : filteredPeriods;
     const toggle = (key: 'eligible_team_ids' | 'eligible_profile_ids', id: string) => setForm(current => ({ ...current, [key]: current[key].includes(id) ? current[key].filter(value => value !== id) : [...current[key], id] }));
     return <Shell title="AS Revision Period Setup" profile={identity.profile}>{!identity.allowed ? <Access identity={identity}/> : <>
     {error && <p className={styles.error} role="alert">{error}</p>}
     {message && <p className={styles.success} role="status">{message}</p>}
-    <section className={styles.section}><div className={styles.actions}><button type="button" className="btn btn-primary" onClick={() => { setShowForm(true); if (period_id)
+    <TestRoundNotice period={showForm ? undefined : selected}/><section className={`${styles.section} ${selected ? styles.selectedPeriod : ''}`} aria-labelledby="selected-period-heading"><div className={styles.sectionHeading}><div><h2 id="selected-period-heading">{selected ? 'Selected Period' : 'Period Setup'}</h2>{selected && <h3>{selected.title}</h3>}</div><div className={styles.actions}><button type="button" className="btn btn-primary" onClick={() => { setForm({ title: '', year: new Date().getFullYear(), cycle: 'Annual', period_type: 'production', starts_at: '', ends_at: '', eligible_team_ids: [], eligible_profile_ids: [] }); setShowForm(true); setError(''); setMessage(''); if (period_id)
             router.push('/admin/as-revisions'); }}>Create revision period</button>
-      {selected && <><RevisionBadge status={selected.status}/><button type="button" className="btn btn-secondary" disabled={busy} onClick={() => changeStatus(selected.status === 'open' ? 'closed' : 'open')}>{selected.status === 'open' ? 'Close editing' : 'Open period'}</button>{deleteButton(selected)}</>}</div>
-      {showForm && <form onSubmit={save}><div className={styles.fields} style={{ marginTop: 14 }}>
+      {selected && <><RevisionBadge status={selected.status}/><button type="button" className="btn btn-secondary" disabled={busy} onClick={() => changeStatus(selected.status === 'open' ? 'closed' : 'open')}>{selected.status === 'open' ? 'Close editing' : 'Open period'}</button>{!isTestPeriod(selected) && deleteButton(selected)}</>}</div></div>
+      {selected?.status === 'draft' && !captured && <p className={styles.notice}>เปิดรอบเพื่อบันทึกฐานงาน AS และสร้างร่างให้พนักงานที่มีสิทธิ์</p>}
+      {selected && captured && <dl className={styles.periodCounts}><div><dt>Employees / requests</dt><dd>{selectedRequests.length}</dd></div><div><dt>Submitted</dt><dd>{selectedRequests.filter(request => request.status === 'submitted').length}</dd></div><div><dt>Returned</dt><dd>{selectedRequests.filter(request => request.status === 'returned').length}</dd></div><div><dt>Published / test completed</dt><dd>{selectedRequests.filter(request => ['published','published_test'].includes(request.status)).length}</dd></div></dl>}
+      {selected?.status === 'open' && !captured && <p className={styles.notice}>รอบเปิดอยู่ แต่ยังไม่มี request ที่บันทึกไว้ กรุณาตรวจสอบผู้มีสิทธิ์และผลการเปิดรอบ</p>}
+      {showForm && <form onSubmit={save}><PeriodTypeSelector value={form.period_type} disabled={!!selected} onChange={period_type => setForm({ ...form, period_type })}/><TestRoundNotice period={form}/><div className={styles.fields} style={{ marginTop: 14 }}>
         <label>Period title<input required value={form.title} onChange={event => setForm({ ...form, title: event.target.value })}/></label>
         <label>Year<input required type="number" min={2000} max={3000} value={form.year} onChange={event => setForm({ ...form, year: Number(event.target.value) })}/></label>
         <label>Cycle<input required value={form.cycle} onChange={event => setForm({ ...form, cycle: event.target.value })}/></label>
         <label>Start<input required type="datetime-local" value={form.starts_at} onChange={event => setForm({ ...form, starts_at: event.target.value })}/></label>
         <label>End<input required type="datetime-local" value={form.ends_at} onChange={event => setForm({ ...form, ends_at: event.target.value })}/></label>
         <label>Official weight target<input value="100%" readOnly/></label>
-      </div><h3>Eligible teams</h3><div className={styles.checks}>{teams.map(team => <label key={team.id}><input type="checkbox" disabled={captured} checked={form.eligible_team_ids.includes(team.id)} onChange={() => toggle('eligible_team_ids', team.id)}/>{team.name}</label>)}</div>
-      <h3>Eligible employees</h3><div className={styles.checks}>{people.map(person => <label key={person.id}><input type="checkbox" disabled={captured} checked={form.eligible_profile_ids.includes(person.id)} onChange={() => toggle('eligible_profile_ids', person.id)}/>{person.display_name}</label>)}</div>
+      </div>{form.period_type !== 'test' && <><h3>Eligible teams</h3><div className={styles.checks}>{teams.map(team => <label key={team.id}><input type="checkbox" disabled={captured} checked={form.eligible_team_ids.includes(team.id)} onChange={() => toggle('eligible_team_ids', team.id)}/>{team.name}</label>)}</div>
+      <h3>Eligible employees</h3><div className={styles.checks}>{people.map(person => <label key={person.id}><input type="checkbox" disabled={captured} checked={form.eligible_profile_ids.includes(person.id)} onChange={() => toggle('eligible_profile_ids', person.id)}/>{person.display_name}</label>)}</div></>}
       <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Saving...' : 'Save period'}</button></form>}
     </section>
-    <section className={styles.section}><h2>Revision periods</h2><div className={styles.tableWrap}><table className={styles.table}><thead><tr><th>Period</th><th>Window</th><th>Status</th><th>Employees</th><th>Actions</th></tr></thead><tbody>{periods.map(period => <tr key={period.id}><td><Link href={`/admin/as-revisions/${period.id}`}>{period.title}</Link><div>{period.year} / {period.cycle}</div></td><td>{new Date(period.starts_at).toLocaleString()} – {new Date(period.ends_at).toLocaleString()}</td><td><RevisionBadge status={period.status}/></td><td>{requests.filter(request => request.period_id === period.id).length}</td><td>{deleteButton(period)}</td></tr>)}</tbody></table></div></section>
-    {selected && <section className={styles.section}><h2>Employee progress</h2><RequestTable requests={requests.filter(request => request.period_id === selected.id)} periods={periods} items={items} teams={teams} reviewBase="/admin/as-revisions/reviews"/>
+    <section className={styles.section} aria-labelledby="all-revision-periods">
+      <div className={styles.periodListToolbar}><h2 id="all-revision-periods">All Revision Periods</h2>
+        <label className={styles.field}>Period Type<select value={periodType} onChange={event => setPeriodType(event.target.value as PeriodType | 'all')}><option value="all">All Rounds</option><option value="production">Production Rounds</option><option value="test">Test Rounds</option></select></label>
+      </div>
+      <div className={styles.tableWrap}><table className={styles.table}><thead><tr><th>Period</th><th>Window</th><th>Status</th><th>Employees / requests</th><th>Actions</th></tr></thead><tbody>
+        {listedPeriods.map(period => <tr key={period.id} className={selected?.id === period.id ? styles.selectedRow : undefined} aria-current={selected?.id === period.id ? 'true' : undefined}>
+          <td><Link href={`/admin/as-revisions/${period.id}`}>{periodLabel(period)}</Link> {selected?.id === period.id && <span className={styles.badge}>Selected</span>}<div>{period.year} / {period.cycle}</div></td>
+          <td>{new Date(period.starts_at).toLocaleString()} – {new Date(period.ends_at).toLocaleString()}</td><td><RevisionBadge status={period.status}/></td>
+          <td>{requests.filter(request => request.period_id === period.id).length}</td><td>{!isTestPeriod(period) && deleteButton(period)}</td>
+        </tr>)}
+        {listedPeriods.length === 0 && <tr><td colSpan={5}>{periods.length === 0 ? 'No revision periods created yet.' : 'No periods match this period type.'}</td></tr>}
+      </tbody></table></div>
+    </section>
+    {selected && <section className={styles.section}><h2>Employee progress</h2><RequestTable requests={requests.filter(request => request.period_id === selected.id)} periods={periods} items={items} teams={teams} reviewBase="/admin/as-revisions/reviews" emptyMessage={selected.status === 'draft' && !captured ? 'Open this period to capture employee AS baselines and create requests.' : 'No employee requests captured for this period. Check eligibility and the period opening result.'}/>
     </section>}
-    {selected && <section className={styles.section} aria-labelledby="delete-revision-period-heading">
+    {selected && isTestPeriod(selected) && <TestRoundCleanup kind="as_revision" periodId={selected.id} onDeleted={() => periodDeleted(selected.id)}/>}
+    {selected && !isTestPeriod(selected) && <section className={styles.section} aria-labelledby="delete-revision-period-heading">
       <h2 id="delete-revision-period-heading">ลบ Period และข้อมูล Revision ทั้งหมด</h2>
       <p className={styles.error}>ลบถาวรทั้งรอบ รวมร่าง รายการ Submit เวอร์ชัน และประวัติ Review ของพนักงานทุกคนในรอบนี้ ไม่สามารถกู้คืนผ่านแอปได้ งานจริงและข้อมูลประเมินจะไม่ถูกลบ</p>
       {selected.status !== 'closed' && <p className={styles.notice}>ต้อง Close editing ก่อนลบ Period</p>}
@@ -249,28 +276,47 @@ export function RevisionPeriods() {
     </section>}
   </>}</Shell>;
 }
-function RequestTable({ requests, periods, items, teams, reviewBase }: {
+function RequestTable({ requests, periods, items, teams, reviewBase, emptyMessage = 'No AS revisions available.' }: {
     requests: RevisionRequest[];
-    periods: RevisionPeriod[];
+    periods: Pick<RevisionPeriod, 'id' | 'title' | 'period_type'>[];
     items: RevisionItem[];
     teams: Team[];
     reviewBase?: string;
+    emptyMessage?: string;
 }) {
     return <div className={styles.tableWrap}><table className={styles.table}><thead><tr><th>Employee / team</th><th>Period</th><th>Status</th><th>Required / approved / returned / pending</th><th>Submitted</th><th>Open</th></tr></thead><tbody>{requests.map(request => {
             const required = items.filter(item => item.request_id === request.id && requiresRevisionApproval(item, items));
             const approved = required.filter(item => item.review_status === 'approved').length;
             const returned = required.filter(item => item.review_status === 'returned').length;
-            return <tr key={request.id}><td>{request.employee_id}<div className={styles.muted}>{teams.find(team => team.id === request.team_id)?.name ?? 'No team'}</div></td><td>{periods.find(period => period.id === request.period_id)?.title ?? '-'}</td><td><RevisionBadge status={request.status}/></td><td>{required.length} / {approved} / {returned} / {required.length - approved - returned}</td><td>{request.submitted_at ? new Date(request.submitted_at).toLocaleString() : '-'}</td><td><Link className="btn btn-secondary" href={`${reviewBase ?? '/employee/as-revisions'}/${request.id}`}>Open</Link></td></tr>;
-        })}</tbody></table>{requests.length === 0 && <p className={styles.notice}>No AS revisions available.</p>}</div>;
+            return <tr key={request.id}><td>{request.employee_id}<div className={styles.muted}>{teams.find(team => team.id === request.team_id)?.name ?? 'No team'}</div></td><td>{periods.find(period => period.id === request.period_id) ? periodLabel(periods.find(period => period.id === request.period_id)!) : '-'}</td><td><RevisionBadge status={request.status}/></td><td>{required.length} / {approved} / {returned} / {required.length - approved - returned}</td><td>{request.submitted_at ? new Date(request.submitted_at).toLocaleString() : '-'}</td><td><Link className="btn btn-secondary" href={`${reviewBase ?? '/employee/as-revisions'}/${request.id}`}>Open</Link></td></tr>;
+        })}</tbody></table>{requests.length === 0 && <p className={styles.notice}>{emptyMessage}</p>}</div>;
 }
-export function RevisionRequests({ review = false }: {
-    review?: boolean;
+function EmployeeRequestTable({ requests, periods, now }: {
+    requests: RevisionRequest[];
+    periods: RevisionEmployeePeriod[];
+    now: Date;
 }) {
+    return <div className={styles.tableWrap}><table className={styles.table}>
+      <thead><tr><th>Period</th><th>Status</th><th>Editing availability</th><th>Open</th></tr></thead>
+      <tbody>{requests.map(request => {
+        const period = periods.find(period => period.id === request.period_id);
+        const availability = revisionEditingAvailability(request, period, now);
+        return <tr key={request.id}><td>{period?.title ?? 'Period information unavailable'} {isTestPeriod(period) && <RevisionBadge status="TEST"/>}
+          {period && <div className={styles.muted}>{new Date(period.starts_at).toLocaleString()} – {new Date(period.ends_at).toLocaleString()}</div>}
+        </td><td><RevisionBadge status={request.status}/></td><td>{availability.label}</td>
+          <td><Link className="btn btn-secondary" href={`/employee/as-revisions/${request.id}`}>{availability.editable ? 'Continue Editing' : 'View'}</Link></td></tr>;
+      })}</tbody>
+    </table></div>;
+}
+export function RevisionRequests({ review = false }: { review?: boolean }) {
     const identity = useIdentity(review ? 'review' : 'employee');
     const [requests, setRequests] = useState<RevisionRequest[]>([]);
-    const [periods, setPeriods] = useState<RevisionPeriod[]>([]);
+    const [periods, setPeriods] = useState<(RevisionPeriod | RevisionEmployeePeriod)[]>([]);
+    const [periodType, setPeriodType] = useState<PeriodType>('production');
     const [items, setItems] = useState<RevisionItem[]>([]);
     const [error, setError] = useState('');
+    const [loading, setLoading] = useState(true);
+    const [metadata, setMetadata] = useState<RevisionEmployeeInboxMetadata | null>(null);
     const [filter, setFilter] = useState('');
     const [search, setSearch] = useState('');
     const [refreshKey, setRefreshKey] = useState(0);
@@ -278,28 +324,74 @@ export function RevisionRequests({ review = false }: {
     const [teamFilter, setTeamFilter] = useState('');
     const [periodFilter, setPeriodFilter] = useState('');
     useEffect(() => {
-        if (!identity.allowed)
-            return;
+        if (!identity.allowed || !identity.profile) return;
         let active = true;
-        const load = () => void Promise.all([revisionRows<RevisionRequest>('as_revision_requests'), revisionRows<RevisionPeriod>('as_revision_periods'), revisionRows<RevisionItem>('as_revision_items'), revisionRows<Team>('teams')])
-            .then(([r, p, i, t]) => { if (active) {
-            setRequests(r);
-            setPeriods(p);
-            setItems(i);
-            setTeams(t);
-        } }).catch(error => { if (active)
-            setError(revisionError(error)); });
-        load();
-        window.addEventListener('focus', load);
-        return () => { active = false; window.removeEventListener('focus', load); };
-    }, [identity.allowed, refreshKey]);
+        let generation = 0;
+        const profileId = identity.profile.id;
+        const load = async () => {
+            const ticket = ++generation;
+            setLoading(true); setError('');
+            try {
+                if (review) {
+                    const [r, p, i, t] = await Promise.all([
+                        revisionRows<RevisionRequest>('as_revision_requests'), revisionRows<RevisionPeriod>('as_revision_periods'),
+                        revisionRows<RevisionItem>('as_revision_items'), revisionRows<Team>('teams'),
+                    ]);
+                    if (!active || ticket !== generation) return;
+                    setRequests(r); setPeriods(p); setItems(i); setTeams(t);
+                } else {
+                    const [r, m] = await Promise.all([
+                        revisionRows<RevisionRequest>('as_revision_requests', { employee_profile_id: profileId }),
+                        revisionRpc<RevisionEmployeeInboxMetadata>('as_revision_employee_inbox_metadata', {}),
+                    ]);
+                    if (!m || !Array.isArray(m.periods) || !m.request_editability || !Number.isInteger(m.own_request_count))
+                        throw new Error('Cannot load AS Revision inbox metadata. Check the employee inbox migration and reload.');
+                    const own = r.filter(request => request.employee_profile_id === profileId);
+                    if (own.length !== m.own_request_count)
+                        throw new Error('พบ request ของคุณ แต่โหลดข้อมูลได้ไม่ครบ กรุณาให้ Admin ตรวจสอบ SELECT/RLS หรือกด Refresh อีกครั้ง');
+                    if (!active || ticket !== generation) return;
+                    setRequests(own.map(request => ({ ...request, can_edit: m.request_editability[request.id] === true })));
+                    setPeriods(m.periods); setMetadata(m);
+                    setPeriodFilter(current => m.periods.length > 1 && m.periods.some(period => period.id === current) ? current : '');
+                }
+            } catch (error) {
+                if (active && ticket === generation) setError(revisionError(error));
+            } finally {
+                if (active && ticket === generation) setLoading(false);
+            }
+        };
+        void load();
+        const onFocus = () => { void load(); };
+        window.addEventListener('focus', onFocus);
+        return () => { active = false; window.removeEventListener('focus', onFocus); };
+    }, [identity.allowed, identity.profile?.id, review, refreshKey]);
+    const reviewPeriods = periodsOfType(periods, periodType);
+    const shownRequests = requests.filter(request => (review || request.employee_profile_id === identity.profile?.id) && (!periodFilter || request.period_id === periodFilter) && (!review ||
+        (reviewPeriods.some(period => period.id === request.period_id) && (!filter || request.status === filter) &&
+        (!teamFilter || request.team_id === teamFilter) && request.employee_id.toLowerCase().includes(search.toLowerCase()))));
+    const employeePeriods = (metadata?.periods ?? []).filter(period => !periodFilter || period.id === periodFilter);
     return <Shell title={review ? 'AS Revision Review' : 'My AS Revision'} profile={identity.profile}>{!identity.allowed ? <Access identity={identity}/> : <>
-    {error && <p className={styles.error} role="alert">{error}</p>}{review && <p className={styles.notice} role="status">Awaiting review: {requests.filter(request => request.status === 'submitted').length}</p>}<button type="button" className="btn btn-secondary" onClick={() => setRefreshKey(key => key + 1)}>Refresh</button><section className={styles.section}><div className={styles.fields}>
-      <label>Employee<input value={search} onChange={event => setSearch(event.target.value)}/></label><label>Status<select value={filter} onChange={event => setFilter(event.target.value)}><option value="">All statuses</option>{['draft', 'submitted', 'returned', 'published', 'cancelled'].map(status => <option key={status}>{status}</option>)}</select></label>
-      <label>Period<select value={periodFilter} onChange={event => setPeriodFilter(event.target.value)}><option value="">All periods</option>{periods.map(period => <option key={period.id} value={period.id}>{period.title}</option>)}</select></label>
-      {review && <label>Team<select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}><option value="">All permitted teams</option>{teams.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label>}
-    </div><RequestTable requests={requests.filter(request => (!filter || request.status === filter) && (!periodFilter || request.period_id === periodFilter) && (!teamFilter || request.team_id === teamFilter) && request.employee_id.toLowerCase().includes(search.toLowerCase()))} periods={periods} items={items} teams={teams} reviewBase={review ? (identity.profile?.role === 'admin' ? '/admin/as-revisions/reviews' : '/manager/as-revisions') : undefined}/></section>
-  </>}</Shell>;
+      {error && <p className={styles.error} role="alert">{error}</p>}
+      {review && !loading && !error && <p className={styles.notice} role="status">Awaiting review: {requests.filter(request => request.status === 'submitted' && reviewPeriods.some(period => period.id === request.period_id)).length}</p>}
+      <button type="button" className="btn btn-secondary" disabled={loading} onClick={() => setRefreshKey(key => key + 1)}>Refresh</button>
+      {loading ? <p className={styles.notice} role="status">Loading AS revisions...</p> : !error && <section className={styles.section}>
+        {review ? <><div className={`${styles.fields} ${styles.reviewFilters}`}>
+          <PeriodTypeFilter className={styles.field} value={periodType} onChange={value => { setPeriodType(value); setPeriodFilter(''); }}/>
+          <label>Employee<input value={search} onChange={event => setSearch(event.target.value)}/></label>
+          <label>Status<select value={filter} onChange={event => setFilter(event.target.value)}><option value="">All statuses</option>{['draft', 'submitted', 'returned', 'published', 'published_test', 'cancelled'].map(status => <option key={status}>{status}</option>)}</select></label>
+          <label>Period<select value={periodFilter} onChange={event => setPeriodFilter(event.target.value)}><option value="">All periods</option>{reviewPeriods.map(period => <option key={period.id} value={period.id}>{periodLabel(period)}</option>)}</select></label>
+          <label>Team<select value={teamFilter} onChange={event => setTeamFilter(event.target.value)}><option value="">All permitted teams</option>{teams.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label>
+        </div><RequestTable requests={shownRequests} periods={periods} items={items} teams={teams} reviewBase={identity.profile?.role === 'admin' ? '/admin/as-revisions/reviews' : '/manager/as-revisions'} emptyMessage="No records match the selected review filters."/></> : <>
+          {periods.length > 1 && <label className={styles.field}>Period<select value={periodFilter} onChange={event => setPeriodFilter(event.target.value)}><option value="">All my periods</option>{periods.map(period => <option key={period.id} value={period.id}>{periodLabel(period)}</option>)}</select></label>}
+          {shownRequests.length > 0 ? <EmployeeRequestTable requests={shownRequests} periods={metadata?.periods ?? []} now={new Date(metadata?.server_now ?? Date.now())}/> :
+            <p className={styles.notice} role="status">{periodFilter && requests.length > 0 ? 'No records match the selected period.' :
+                !metadata?.has_periods ? 'ยังไม่มีรอบ AS Revision ที่สร้างขึ้น' :
+                periods.length === 0 ? 'ยังไม่มีรอบ AS Revision ที่คุณได้รับสิทธิ์' : 'ยังไม่มีร่าง AS Revision สำหรับคุณ'}</p>}
+          {employeePeriods.filter(period => !requests.some(request => request.period_id === period.id)).map(period =>
+            <p key={period.id} className={styles.notice} role="status">{periodLabel(period)}: {revisionPeriodWithoutRequestMessage(period)}</p>)}
+        </>}
+      </section>}
+    </>}</Shell>;
 }
 export function RevisionWorkspacePage({ review = false, compare = false }: {
     review?: boolean;
@@ -318,6 +410,7 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
     const [confirmed, setConfirmed] = useState(false);
     const [versionId, setVersionId] = useState('');
     const [comments, setComments] = useState<Record<string, string>>({});
+    const [reviewerNames, setReviewerNames] = useState<Record<string, string>>({});
     const [exceptionReason, setExceptionReason] = useState('');
     const [extension, setExtension] = useState('');
     const [showNewTask, setShowNewTask] = useState(false);
@@ -336,6 +429,24 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
     } }
     useEffect(() => { if (identity.allowed)
         void load(); }, [identity.allowed, request_id]);
+    useEffect(() => {
+        let active = true;
+        const own = identity.profile ? { [identity.profile.id]: identity.profile.display_name } : {};
+        setReviewerNames(own);
+        if (workspace) {
+            const ids = [...new Set([...workspace.reviews.map(event => event.reviewer_id), ...workspace.versions.map(version => version.submitted_by)])].filter(Boolean);
+            void (async () => {
+                const names: Record<string, string> = { ...own };
+                for (let offset = 0; offset < ids.length; offset += 100) {
+                    const { data, error } = await supabase.from('profiles').select('id,display_name').in('id', ids.slice(offset, offset + 100));
+                    if (error) break; // Optional names must not block AS editing or broaden profile access.
+                    for (const profile of data ?? []) if (profile.display_name) names[profile.id] = profile.display_name;
+                }
+                if (active) setReviewerNames(names);
+            })().catch(() => { /* Retain permitted names and use the history's neutral fallback. */ });
+        }
+        return () => { active = false; };
+    }, [workspace, identity.profile]);
     useEffect(() => {
         if (showNewTask && typeof document !== 'undefined')
             document.querySelector<HTMLInputElement>('#revision-new-task input')?.focus();
@@ -406,7 +517,7 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
                 review_action: action, review_comment: comments[item?.id ?? 'overall'] ?? '', expected_version: workspace.request.current_version });
             await load();
             setComments(current => ({ ...current, [item?.id ?? 'overall']: '' }));
-            setMessage(result.status === 'published' ? 'All required jobs approved. AS configuration published successfully.' : action === 'return' ? 'Returned for correction.' : 'Review saved.');
+            setMessage(result.status === 'published_test' ? 'TEST publication completed. Live tasks were not changed.' : result.status === 'published' ? 'All required jobs approved. AS configuration published successfully.' : action === 'return' ? 'Returned for correction.' : 'Review saved.');
         }
         catch (error) {
             setError(revisionError(error));
@@ -435,6 +546,14 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
     }
     const shown = versionId ? workspace?.versions.find(version => version.id === versionId)?.items ?? items : items;
     const validation = workspace ? validateRevision(shown, workspace.request.baseline, workspace.period.weight_target) : null;
+    const feedback = workspace ? currentRevisionFeedback(workspace) : undefined;
+    const submitHint = busy ? 'Please wait for the current action.' : dirty ? 'Save Draft before submitting.' : validation?.errors.length ? 'Resolve blocking validation before submitting.' : !confirmed ? 'Confirm the saved comparison before submitting.' : '';
+    const goToReturnedTask = (item: RevisionItem) => {
+        const target = document.getElementById(revisionTaskAnchor(item.id));
+        target?.querySelector(':scope > details')?.setAttribute('open', '');
+        target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        target?.focus({ preventScroll: true });
+    };
     const scopeEditable = (item: RevisionItem) => !!workspace?.can_edit && !review && !compare && !versionId && !busy &&
         (workspace.request.status === 'draft' || item.review_status === 'returned');
     const editable = (item: RevisionItem) => scopeEditable(item) && effectiveRevisionAction(item, items) !== 'exclude';
@@ -469,7 +588,9 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
     <label>Output / deliverable<textarea value={item.business.output ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'output', event.target.value || null)}/></label>
     <label>Frequency count<input type="number" min={0} step="any" value={item.business.frequency_count ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'frequency_count', event.target.value === '' ? null : Number(event.target.value))}/></label>
     <label>Frequency unit<select value={item.business.frequency_unit ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'frequency_unit', event.target.value || null)}><option value="">Unspecified</option>{[['year', 'ต่อปี'], ['month', 'ต่อเดือน'], ['academic_year', 'ต่อปีการศึกษา'], ['semester', 'ต่อภาคการศึกษา']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-    <label>Time per occurrence (minutes)<input type="number" min={0} step="any" value={item.business.time_per_occurrence_minutes ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'time_per_occurrence_minutes', event.target.value === '' ? null : Number(event.target.value))}/></label>
+    <label>หน่วยของปริมาณงาน<select value={item.business.quantity_unit ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'quantity_unit', event.target.value || null)}><option value="">Unspecified</option>{REVISION_QUANTITY_UNITS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+    <label>คุณภาพที่คาดหวัง (Expected Quality)<textarea rows={3} placeholder="ระบุเกณฑ์คุณภาพหรือผลลัพธ์ที่คาดหวังจากงานนี้" value={item.business.expected_quality ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'expected_quality', event.target.value || null)}/></label>
+    <label>บุคคล/หน่วยงานที่รับบริการ (Service Recipients)<textarea rows={3} placeholder="ระบุบุคคล กลุ่มผู้รับบริการ หรือหน่วยงานที่ได้รับบริการ" value={item.business.service_recipients ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'service_recipients', event.target.value || null)}/></label>
     <label>Priority<select value={item.business.priority ?? 'Medium'} disabled={!editable(item)} onChange={event => changeBusiness(item, 'priority', event.target.value)}>{['Low', 'Medium', 'High'].map(value => <option key={value}>{value}</option>)}</select></label>
     <label>Start date<input type="date" value={item.business.start_date ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'start_date', event.target.value || null)}/></label>
     <label>End date<input type="date" value={item.business.end_date ?? ''} disabled={!editable(item)} onChange={event => changeBusiness(item, 'end_date', event.target.value || null)}/></label>
@@ -484,7 +605,8 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
         const children = orderedItems(items.filter(child => child.parent_task_id === item.source_task_id));
         const available = workspace?.available_user_added_tasks?.filter(task => task.parent_id === item.source_task_id) ?? [];
         const rootWeight = weightBreakdown.find(row => row.taskId === item.source_task_id);
-        return <article className={`${styles.job} ${effectiveAction === 'exclude' ? styles.excluded : ''}`} key={item.id} data-revision-task={item.source_task_id}>
+        const isReturned = !versionId && workspace?.request.status === 'returned' && item.review_status === 'returned';
+        return <article id={revisionTaskAnchor(item.id)} tabIndex={-1} className={`${styles.job} ${effectiveAction === 'exclude' ? styles.excluded : ''} ${isReturned ? styles.returnedJob : ''}`} key={item.id} data-revision-task={item.source_task_id}>
           <div className={styles.jobHeading}>
             {item.kind === 'original' ? <div><h3 className={effectiveAction === 'exclude' ? styles.removedName : undefined}>{item.business.name}</h3><label className={styles.selection}><input type="checkbox" checked={effectiveAction !== 'exclude'} disabled={!canToggleOriginal(item)} onChange={event => toggleOriginal(item, event.target.checked)}/> รวมงานนี้ใน AS รอบใหม่</label></div> : <label className={styles.selection}><input type="checkbox" checked={effectiveAction !== 'exclude'} disabled={!canSelect(item)} onChange={event => updateItem(item.id, { action: event.target.checked ? (item.is_new && !item.parent_task_id ? 'promote' : 'keep') : 'exclude', business: { ...item.business, weight: 0 } })}/> {item.business.name}</label>}
             <div className={styles.actions}>{item.is_new && <RevisionBadge status="new_task"/>}<RevisionBadge status={item.review_status}/>
@@ -492,6 +614,7 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
               {rootWeight?.usesChildWeights && <strong className={styles.countedWeight}>นับรวม {weightLabel(rootWeight.effectiveWeight)} จากงานย่อย AS</strong>}
             </div>
           </div>
+          {isReturned && <TaskReturnFeedback event={feedback?.itemReturns.get(item.id)} names={reviewerNames} returned/>}
           {item.kind === 'original' && canSelect(item) && !canToggleOriginal(item) && <p className={styles.notice}>การเอาออกหรือคืนงานนี้กระทบงานย่อย กรุณาให้ Reviewer Return ทั้งสาขาหรือทั้งฉบับก่อน</p>}
           {effectiveAction !== 'exclude' ? <>
             {item.kind === 'user_added' && <label className={styles.taskType}>Task type <select value={item.action} disabled={!editable(item)} onChange={event => updateItem(item.id, { action: event.target.value as RevisionItem['action'], business: { ...item.business, weight: 0 } })}>
@@ -510,16 +633,36 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
     };
     return <Shell title={compare ? 'Original vs Revised AS' : 'AS Revision Workspace'} profile={identity.profile}>{!identity.allowed ? <Access identity={identity}/> : <>
     {error && <p className={styles.error} role="alert">{error}</p>}{message && <p className={styles.success} role="status">{message}</p>}
-    {workspace && <><section className={styles.section}><h2>{workspace.period.title} / {workspace.request.employee_id}</h2><div className={styles.actions}><RevisionBadge status={workspace.request.status}/><span>{dirty ? 'Unsaved changes' : 'Saved draft / version ' + workspace.request.current_version}</span>
-      {!review && <>{!compare ? <Link className="btn btn-secondary" href={`/employee/as-revisions/${request_id}/compare`} onClick={event => { if (dirty) {
-                    event.preventDefault();
-                    setError('Save Draft before reviewing the comparison.');
-                } }}>Review Changes</Link> : <Link className="btn btn-secondary" href={`/employee/as-revisions/${request_id}`}>Continue Editing</Link>}
-        {workspace.can_edit && !compare && <button className="btn btn-primary" type="button" disabled={busy || !dirty} onClick={save}>Save Draft</button>}</>}
-      {!review && !compare && !versionId && workspace.can_edit && <button className="btn btn-secondary" type="button" disabled={busy || !canChangeTasks} onClick={() => openNewTask()}>Add new task</button>}
-      <label>Version <select value={versionId} onChange={event => setVersionId(event.target.value)}><option value="">Current saved/draft</option>{workspace.versions.map(version => <option key={version.id} value={version.id}>Submitted version {version.version_no}</option>)}</select></label><button type="button" className="btn btn-secondary" disabled={busy} onClick={() => { if (!dirty || confirm('Discard unsaved changes and reload?'))
-                void load(); }}>Refresh</button></div>
-      {workspace.publication && <p className={styles.success}>Published successfully. Effective AS version: {workspace.publication.effective_version} / {new Date(workspace.publication.published_at).toLocaleString()}</p>}
+    {workspace && !review && !workspace.can_edit && <p className={styles.notice} role="status">{revisionEditingAvailability({ ...workspace.request, can_edit: workspace.can_edit }, workspace.period).label}</p>}
+    {workspace && <><TestRoundNotice period={workspace.period}/><section className={styles.section}>
+      {!review && <Link href="/employee/as-revisions" className="btn btn-secondary">Back to My AS Revision</Link>}
+      <h2>{periodLabel(workspace.period)} / {workspace.request.employee_id}</h2>
+      <div className={styles.workflowState}><RevisionBadge status={workspace.request.status}/>
+        <span className={dirty ? styles.unsaved : styles.muted}>{dirty ? 'Unsaved changes' : 'Draft saved · Version ' + workspace.request.current_version}</span>
+        <span>{versionId ? 'Submitted version · Read only' : revisionEditingAvailability({ ...workspace.request, can_edit: workspace.can_edit }, workspace.period).label}</span>
+      </div>
+      <div className={styles.workspaceToolbar}>
+        <div className={styles.workspacePrimary}>
+          {!review && <>{!compare ? <Link className={dirty ? 'btn btn-secondary' : 'btn btn-primary'} aria-disabled={dirty || busy} title={dirty ? 'Save Draft before reviewing changes.' : 'Compare the saved original and revised AS.'} href={`/employee/as-revisions/${request_id}/compare`} onClick={event => {
+            if (dirty || busy) { event.preventDefault(); setError(dirty ? 'Save Draft before reviewing the comparison.' : 'Please wait for the current action.'); }
+          }}>Review Changes</Link> : <Link className="btn btn-secondary" href={`/employee/as-revisions/${request_id}`}>Continue Editing</Link>}
+            {workspace.can_edit && !compare && <button className={dirty ? 'btn btn-primary' : 'btn btn-secondary'} type="button" disabled={busy || !dirty} title={dirty ? 'Save the current draft.' : 'No unsaved changes.'} onClick={save}>Save Draft</button>}
+            {compare && workspace.can_edit && !versionId && <button className="btn btn-primary" type="button" onClick={submit} disabled={busy || dirty || !confirmed || !!validation?.errors.length} title={submitHint || 'Send the saved AS configuration for review.'}>{workspace.request.status === 'returned' ? 'Resubmit for Approval' : 'Submit for Approval'}</button>}
+          </>}
+          {!review && !compare && !versionId && workspace.can_edit && <button className="btn btn-secondary" type="button" disabled={busy || dirty || !canChangeTasks} title={dirty ? 'Save Draft before adding a task.' : !canChangeTasks ? 'Adding tasks requires a draft or a whole-configuration Return.' : 'Add a proposal to this revision draft.'} onClick={() => openNewTask()}>Add new task</button>}
+        </div>
+        <div className={styles.workspaceSecondary}><label className={styles.versionField}>Version<select value={versionId} onChange={event => setVersionId(event.target.value)}><option value="">Current saved/draft</option>{workspace.versions.map(version => <option key={version.id} value={version.id}>Submitted version {version.version_no}</option>)}</select></label>
+          <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => { if (!dirty || confirm('Discard unsaved changes and reload?')) void load(); }}>Refresh</button>
+        </div>
+      </div>
+      {dirty && !review && <p className={styles.actionHint} role="status">Unsaved changes — save the draft before review or submission.</p>}
+      {compare && !review && workspace.can_edit && !versionId && <div className={styles.submitConfirmation}>
+        <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/> I have reviewed the original and revised AS comparison.</label>
+        {submitHint && <p className={styles.actionHint}>{submitHint}</p>}
+      </div>}
+    {!versionId && <ReturnedSummary workspace={workspace} names={reviewerNames} onTask={goToReturnedTask}/>}
+      {workspace.publication && isTestPeriod(workspace.period) && <section><h3>Final TEST AS</h3><div className={styles.tableWrap}><table className={styles.table}><thead><tr><th>Job</th><th>Parent</th><th>Official weight</th><th>Source</th><th>State</th></tr></thead><tbody>{workspace.publication.published_tasks?.map(task => <tr key={task.id}><td>{task.name}</td><td>{workspace.publication?.published_tasks?.find(parent => parent.id === task.parent_id)?.name ?? '-'}</td><td>{task.weight ?? 0}%</td><td>{task.task_source}</td><td>{task.as_archived_at ? 'Archived in simulation' : 'Included'}</td></tr>)}</tbody></table></div></section>}
+      {workspace.publication && <p className={styles.success}>{isTestPeriod(workspace.period) ? 'TEST simulated publication. No live task changes.' : 'Published successfully.'} Effective AS version: {workspace.publication.effective_version} / {new Date(workspace.publication.published_at).toLocaleString()}</p>}
       {validation && <><div className={styles.metrics}><span>Before: <strong>{weightLabel(validation.before)}</strong></span><span>Revised: <strong>{validation.total === null ? '-' : weightLabel(validation.total)}</strong></span><span>Target: <strong>{weightLabel(workspace.period.weight_target)}</strong></span>
         <strong className={validation.total !== null && Math.abs(validation.total - workspace.period.weight_target) > 0.01 ? styles.overTarget : undefined}>{validation.total === null ? 'ตรวจสอบข้อมูลน้ำหนัก' : Math.abs(validation.total - workspace.period.weight_target) <= 0.01 ? 'ครบตามเป้าหมาย' : validation.total > workspace.period.weight_target ? `เกินเป้าหมาย ${weightLabel(validation.total - workspace.period.weight_target)}` : `ยังขาด ${weightLabel(workspace.period.weight_target - validation.total)}`}</strong></div>
         {weightBreakdown.length > 0 && <div className={styles.tableWrap}><table className={styles.table}><caption>น้ำหนักทางการที่นับรวมในร่าง</caption><thead><tr><th>งานหลัก AS</th><th>น้ำหนักที่ระบุ</th><th>นับรวมในยอด</th><th>รายการที่นำมาคำนวณ</th></tr></thead><tbody>
@@ -532,10 +675,13 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
                         const changed = new Set(revisionDifferences(item).map(([key]) => key));
                         const parent = shown.find(candidate => candidate.source_task_id === item.parent_task_id);
                         const excluded = effectiveRevisionAction(item, shown) === 'exclude';
-                        return <div className={`${styles.job} ${excluded ? styles.excluded : ''}`} style={{ paddingLeft: Math.min(depth, 4) * 12 }} key={item.id}><h3><span className={excluded ? styles.removedName : undefined}>{item.business.name}</span> <RevisionBadge status={effectiveRevisionAction(item, shown)}/>{item.is_new && <RevisionBadge status="new_task"/>} <RevisionBadge status={(versionId ? item : workspace.items.find(current => current.id === item.id) ?? item).review_status}/>{changed.size === 0 && item.kind === 'original' && !excluded && <span className={styles.muted}> Unchanged</span>}</h3>
+                        const currentItem = workspace.items.find(current => current.id === item.id) ?? item;
+                        const isReturned = !versionId && workspace.request.status === 'returned' && currentItem.review_status === 'returned';
+                        return <div id={revisionTaskAnchor(item.id)} tabIndex={-1} className={`${styles.job} ${excluded ? styles.excluded : ''} ${isReturned ? styles.returnedJob : ''}`} style={{ paddingLeft: Math.min(depth, 4) * 12 }} key={item.id}><h3><span className={excluded ? styles.removedName : undefined}>{item.business.name}</span> <RevisionBadge status={effectiveRevisionAction(item, shown)}/>{item.is_new && <RevisionBadge status="new_task"/>} <RevisionBadge status={(versionId ? item : workspace.items.find(current => current.id === item.id) ?? item).review_status}/>{changed.size === 0 && item.kind === 'original' && !excluded && <span className={styles.muted}> Unchanged</span>}</h3>
+        {isReturned && <TaskReturnFeedback event={feedback?.itemReturns.get(item.id)} names={reviewerNames} returned/>}
         {excluded && <p className={styles.notice}>{item.kind === 'original' ? 'เสนอเอางาน AS ออก / ต้องอนุมัติการเอาออก / ไม่นับน้ำหนักในร่าง' : 'ไม่รวมใน AS รอบใหม่'}{excludedRevisionAncestor(item, shown) && ` พร้อม parent: ${excludedRevisionAncestor(item, shown)!.business.name}`}</p>}
         <p className={styles.muted}>Parent: {parent?.business.name ?? 'Root AS job'} / {item.is_new ? 'New task ID' : 'Source task'}: {item.source_task_id}</p>
-        <div className={styles.comparison}>{[item.original_business, item.business].map((business, index) => <div key={index}><strong>{index === 0 ? (item.is_new ? 'NOT IN ORIGINAL AS' : 'ORIGINAL AS') : 'REVISED AS'}</strong><dl>{REVISION_FIELDS.map(([key, label]) => <div key={key} className={changed.has(key) ? styles.changed : undefined}><dt>{label}</dt><dd>{index === 1 && key === 'weight' && excluded ? `0% counted / retained weight ${business.weight ?? 0}%` : String(business[key] ?? '-')}</dd></div>)}</dl></div>)}</div>
+        <div className={styles.comparison}>{[item.original_business, item.business].map((business, index) => <div key={index}><strong>{index === 0 ? (item.is_new ? 'NOT IN ORIGINAL AS' : 'ORIGINAL AS') : 'REVISED AS'}</strong><dl>{REVISION_FIELDS.map(([key, label]) => <div key={key} className={changed.has(key) ? styles.changed : undefined}><dt>{label}</dt><dd>{index === 1 && key === 'weight' && excluded ? `0% counted / retained weight ${business.weight ?? 0}%` : revisionFieldValue(key, business)}</dd></div>)}</dl></div>)}</div>
         {reviewControls(workspace.items.find(current => current.id === item.id) ?? item)}
       </div>;
                     })}</section> : <>
@@ -555,12 +701,12 @@ export function RevisionWorkspacePage({ review = false, compare = false }: {
         {orderedItems(items).map(({ item }) => renderJob(item))}
       </section>
     </>}
-    {compare && !review && workspace.can_edit && !versionId && <section className={styles.section}><label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)}/> I have reviewed the original and revised AS comparison.</label><div className={styles.actions}><button className="btn btn-primary" type="button" onClick={submit} disabled={busy || dirty || !confirmed || !!validation?.errors.length}>{workspace.request.status === 'returned' ? 'Resubmit for Approval' : 'Submit for Approval'}</button></div></section>}
+
     {review && <section className={styles.section}><h2>Overall review</h2>{reviewControls()}</section>}
     {identity.profile?.role === 'admin' && !['published', 'cancelled'].includes(workspace.request.status) && <section className={styles.section}><h2>Admin exception</h2><div className={styles.fields}>
       <label>Reason<textarea value={exceptionReason} onChange={event => setExceptionReason(event.target.value)}/></label><label>Editing extension until<input type="datetime-local" value={extension} onChange={event => setExtension(event.target.value)}/></label>
       </div><div className={styles.actions}><button className="btn btn-secondary" type="button" disabled={busy || !extension || !exceptionReason.trim()} onClick={() => adminException('extend')}>Extend editing</button><button className="btn btn-secondary" type="button" disabled={busy || !exceptionReason.trim()} onClick={() => adminException('cancel')}>Cancel request</button></div></section>}
-    <section className={styles.section}><h2>Submission and review history</h2><ul className={styles.history}>{workspace.versions.map(version => <li key={version.id}>Version {version.version_no} / {new Date(version.created_at).toLocaleString()} / {version.items.length} items</li>)}{workspace.reviews.map(event => <li key={event.id}><strong>{event.action}</strong> / {new Date(event.created_at).toLocaleString()} / {event.reviewer_id}{event.item_id && <> / {workspace.items.find(item => item.id === event.item_id)?.business.name}</>}{event.comment && <div>{event.comment}</div>}</li>)}</ul></section>
+    <RevisionHistory workspace={workspace} names={reviewerNames}/>
     </>}
   </>}</Shell>;
 }
